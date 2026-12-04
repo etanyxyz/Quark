@@ -1,0 +1,238 @@
+//! Configuration loaded from the environment / `.env` file.
+//!
+//! Names follow PLAN.md section 7 (Phase 0 "Config keys").
+//! Secret values are never logged; use [`Config::describe`] for startup output.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+/// Presence handling mode (PLAN.md Phase 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PresenceMode {
+    /// Poll WebQuery `clientlist`; connect/disconnect with the server's human count.
+    Query,
+    /// Always stay connected; only pause/resume based on channel occupancy.
+    Connected,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    // Jellyfin
+    pub jellyfin_url: String,
+    pub jellyfin_api_key: Option<String>,
+    pub jellyfin_username: Option<String>,
+    pub jellyfin_password: Option<String>,
+    pub jellyfin_user_id: Option<String>,
+
+    // TeamSpeak
+    pub ts_host: String,
+    pub ts_port: u16,
+    pub ts_server_password: Option<String>,
+    /// Home channel, by numeric id or by name.
+    pub ts_channel: ChannelTarget,
+    pub ts_channel_password: Option<String>,
+    pub ts_nickname: String,
+    pub ts_identity_path: PathBuf,
+    pub ts_query_url: Option<String>,
+    pub ts_query_api_key: Option<String>,
+
+    // Web GUI
+    pub web_bind: String,
+    pub web_password: String,
+
+    // Behaviour
+    pub idle_grace_secs: u64,
+    pub resume_on_return: bool,
+    pub default_volume: u8,
+    pub max_track_mb: u64,
+    pub presence_mode: PresenceMode,
+
+    // Paths
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelTarget {
+    Id(i64),
+    Name(String),
+}
+
+impl Config {
+    /// Load from the process environment (a `.env` file should already be
+    /// applied via [`dotenvy::dotenv`] by the caller).
+    pub fn from_env() -> Result<Self> {
+        let jellyfin_url = required("JELLYFIN_URL")?
+            .trim_end_matches('/')
+            .to_string();
+
+        let jellyfin_api_key = optional("JELLYFIN_API_KEY");
+        let jellyfin_username = optional("JELLYFIN_USERNAME");
+        let jellyfin_password = optional("JELLYFIN_PASSWORD");
+        if jellyfin_api_key.is_none() && jellyfin_username.is_none() {
+            anyhow::bail!("either JELLYFIN_API_KEY or JELLYFIN_USERNAME + JELLYFIN_PASSWORD must be set");
+        }
+
+        let ts_host = optional("TS_HOST").unwrap_or_else(|| "127.0.0.1".into());
+        let ts_port = parse_or("TS_PORT", 9987)?;
+        let ts_channel = match optional("TS_CHANNEL") {
+            Some(ref v) if !v.is_empty() => match v.parse::<i64>() {
+                Ok(id) => ChannelTarget::Id(id),
+                Err(_) => ChannelTarget::Name(v.clone()),
+            },
+            _ => ChannelTarget::Name("Music".into()),
+        };
+        let ts_nickname = optional("TS_NICKNAME").unwrap_or_else(|| "TS6 Music Bot".into());
+        let ts_identity_path = PathBuf::from(
+            optional("TS_IDENTITY_PATH").unwrap_or_else(|| "data/identity.json".into()),
+        );
+        let ts_query_url = optional("TS_QUERY_URL").filter(|s| !s.is_empty());
+        let ts_query_api_key = optional("TS_QUERY_API_KEY").filter(|s| !s.is_empty());
+
+        let web_bind = optional("WEB_BIND").unwrap_or_else(|| "0.0.0.0:8080".into());
+        let web_password = required("WEB_PASSWORD").context("WEB_PASSWORD is required")?;
+
+        let idle_grace_secs = parse_or("IDLE_GRACE_SECS", 60)?;
+        let resume_on_return = parse_bool_or("RESUME_ON_RETURN", true)?;
+        let default_volume = {
+            let v = parse_or::<u32>("DEFAULT_VOLUME", 30)?;
+            v.clamp(0, 100) as u8
+        };
+        let max_track_mb = parse_or("MAX_TRACK_MB", 200)?;
+        let presence_mode = match optional("PRESENCE_MODE").as_deref() {
+            Some("connected") => PresenceMode::Connected,
+            _ => PresenceMode::Query,
+        };
+
+        let data_dir = PathBuf::from(optional("DATA_DIR").unwrap_or_else(|| "data".into()));
+
+        Ok(Self {
+            jellyfin_url,
+            jellyfin_api_key,
+            jellyfin_username,
+            jellyfin_password,
+            jellyfin_user_id: optional("JELLYFIN_USER_ID").filter(|s| !s.is_empty()),
+            ts_host,
+            ts_port,
+            ts_server_password: optional("TS_SERVER_PASSWORD").filter(|s| !s.is_empty()),
+            ts_channel,
+            ts_channel_password: optional("TS_CHANNEL_PASSWORD").filter(|s| !s.is_empty()),
+            ts_nickname,
+            ts_identity_path,
+            ts_query_url,
+            ts_query_api_key,
+            web_bind,
+            web_password,
+            idle_grace_secs,
+            resume_on_return,
+            default_volume,
+            max_track_mb,
+            presence_mode,
+            data_dir,
+        })
+    }
+
+    /// Log-safe one-line summary (secrets masked, only presence/length shown).
+    pub fn describe(&self) -> String {
+        let chan = match &self.ts_channel {
+            ChannelTarget::Id(i) => format!("channel#{i}"),
+            ChannelTarget::Name(n) => format!("channel \"{n}\""),
+        };
+        format!(
+            "jellyfin={} auth={} | ts={}:{} {chan} nick=\"{}\" query={} | web={} | \
+             grace={}s resume={} vol={} cap={}MB presence={:?}",
+            self.jellyfin_url,
+            auth_kind(self.jellyfin_api_key.as_deref(), self.jellyfin_username.as_deref()),
+            self.ts_host,
+            self.ts_port,
+            self.ts_nickname,
+            yes_no(self.ts_query_url.is_some()),
+            self.web_bind,
+            self.idle_grace_secs,
+            self.resume_on_return,
+            self.default_volume,
+            self.max_track_mb,
+            self.presence_mode,
+        )
+    }
+}
+
+fn auth_kind(key: Option<&str>, user: Option<&str>) -> &'static str {
+    match (key, user) {
+        (Some(_), _) => "api-key",
+        (None, Some(_)) => "user/pass",
+        (None, None) => "none",
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn required(key: &str) -> Result<String> {
+    let v = std::env::var(key)
+        .with_context(|| format!("required config {key} is not set"))?;
+    if v.trim().is_empty() {
+        anyhow::bail!("required config {key} is empty");
+    }
+    Ok(v)
+}
+
+fn optional(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse_or<T: std::str::FromStr>(key: &str, default: T) -> Result<T>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    match optional(key) {
+        Some(v) => v
+            .trim()
+            .parse::<T>()
+            .with_context(|| format!("config {key}={v:?} is not a valid number")),
+        None => Ok(default),
+    }
+}
+
+fn parse_bool_or(key: &str, default: bool) -> Result<bool> {
+    parse_bool(optional(key).as_deref(), key, default)
+}
+
+fn parse_bool(raw: Option<&str>, key: &str, default: bool) -> Result<bool> {
+    match raw {
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            other => anyhow::bail!("config {key}={other:?} is not a boolean"),
+        },
+        None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bool_parsing_variants() {
+        assert!(!parse_bool(Some("no"), "X", true).unwrap());
+        assert!(!parse_bool(Some("0"), "X", true).unwrap());
+        assert!(parse_bool(Some("YES"), "X", false).unwrap());
+        assert!(parse_bool(Some("true"), "X", false).unwrap());
+        assert!(parse_bool(None, "X", true).unwrap());
+        assert!(!parse_bool(None, "X", false).unwrap());
+        assert!(parse_bool(Some("maybe"), "X", true).is_err());
+    }
+
+    #[test]
+    fn channel_target_parses_id_and_name() {
+        assert_eq!(
+            "123".parse::<i64>().map(ChannelTarget::Id).unwrap(),
+            ChannelTarget::Id(123)
+        );
+        assert!("Music".parse::<i64>().is_err());
+    }
+}

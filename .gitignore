@@ -1,0 +1,6 @@
+/target
+.env
+PLAN.md
+AGENT.md
+/data
+*.log
