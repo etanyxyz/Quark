@@ -53,6 +53,33 @@ pub struct Jellyfin {
 
 impl Jellyfin {
     /// Build the client and authenticate once (fail fast at startup).
+    /// Connect, retrying a few times: a Jellyfin that is down at boot is a
+    /// common failure (nas still starting, container restarting).
+    pub async fn connect_retry(
+        cfg: &Config,
+        attempts: u32,
+        delay: std::time::Duration,
+    ) -> Result<Self> {
+        let mut last: Option<anyhow::Error> = None;
+        for i in 0..attempts.max(1) {
+            match Self::connect(cfg).await {
+                Ok(jf) => return Ok(jf),
+                Err(e) => {
+                    tracing::warn!(
+                        "jellyfin: connect attempt {}/{} failed: {e:#}",
+                        i + 1,
+                        attempts
+                    );
+                    last = Some(e);
+                    if i + 1 < attempts {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("jellyfin unreachable")))
+    }
+
     pub async fn connect(cfg: &Config) -> Result<Self> {
         let http = |timeout: Option<Duration>| {
             let mut b = Client::builder()

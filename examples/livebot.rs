@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     say!("GATE-config {}", cfg.describe());
 
     // --- tracks for the first-connect autostart ---
-    let jf = Arc::new(Jellyfin::connect(&cfg).await?);
+    let jf = Arc::new(Jellyfin::connect_retry(&cfg, 5, Duration::from_secs(3)).await?);
     let albums = jf.albums(0, 1, None).await?;
     let album = albums.first().context("no albums")?;
     let mut tracks = jf.album_tracks(&album.id).await?;
@@ -203,8 +203,14 @@ async fn main() -> Result<()> {
         let t = Arc::clone(&term);
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
-            if let Ok(mut s) = signal(SignalKind::terminate()) {
-                while s.recv().await.is_some() {
+            if let Ok(mut term) = signal(SignalKind::terminate())
+                && let Ok(mut int) = signal(SignalKind::interrupt())
+            {
+                loop {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
                     t.store(true, Ordering::Relaxed);
                 }
             }

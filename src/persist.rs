@@ -149,8 +149,26 @@ pub async fn load(jf: &Jellyfin, path: &Path) -> Result<Option<SavedState>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let mut st: SavedState = serde_json::from_slice(&data)
-        .with_context(|| format!("parse {}", path.display()))?;
+    let mut st: SavedState = match serde_json::from_slice(&data) {
+        Ok(st) => st,
+        Err(e) => {
+            // Corrupted file: keep it for inspection and start clean.
+            let backup = path.with_extension(format!(
+                "json.corrupt-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            ));
+            tracing::warn!(
+                "persist: {} is corrupted ({e}); moving to {} and starting clean",
+                path.display(),
+                backup.display()
+            );
+            std::fs::rename(path, &backup).ok();
+            return Ok(None);
+        }
+    };
     if st.version != VERSION {
         tracing::warn!("persist: unknown state version {}; ignoring", st.version);
         return Ok(None);
@@ -290,6 +308,7 @@ mod tests {
             volume: 42,
             connection: ConnStatus::Connected,
             presence: Presence::Occupied,
+            last_error: None,
         };
         let st = from_snapshot(&s);
         assert_eq!(st.current, 1);

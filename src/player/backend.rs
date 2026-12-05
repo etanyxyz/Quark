@@ -99,6 +99,11 @@ pub struct AudioBackend {
 }
 
 impl AudioBackend {
+    /// Live (frames_sent, underrun_frames) from the pacer.
+    pub fn stats(&self) -> (u64, u64) {
+        self.controls.live_stats()
+    }
+
     /// Spawns the pacer (Opus packets to `sink`; returning false aborts it,
     /// e.g. the TS connection died) and the job manager.
     pub fn spawn(

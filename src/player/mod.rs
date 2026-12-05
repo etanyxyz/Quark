@@ -63,6 +63,8 @@ pub struct Snapshot {
     pub volume: u32,
     pub connection: ConnStatus,
     pub presence: Presence,
+    /// Last recoverable error (Jellyfin fetch/decode failure etc.) for the GUI.
+    pub last_error: Option<String>,
 }
 
 impl Default for Snapshot {
@@ -77,6 +79,7 @@ impl Default for Snapshot {
             volume: 60,
             connection: ConnStatus::Disconnected,
             presence: Presence::Unknown,
+            last_error: None,
         }
     }
 }
@@ -199,6 +202,7 @@ impl Player {
             state: PlayState::Stopped,
             auto_paused: false,
             resume_at: None,
+            last_error: None,
             out: st,
             rx: cr,
         };
@@ -233,6 +237,8 @@ struct Actor {
     auto_paused: bool,
     /// Phase 8: restored position, no backend job yet.
     resume_at: Option<ResumeAt>,
+    /// Phase 10: last recoverable error, surfaced in the GUI.
+    last_error: Option<String>,
     out: watch::Sender<Snapshot>,
     rx: mpsc::UnboundedReceiver<ActorMsg>,
 }
@@ -479,6 +485,7 @@ impl Actor {
                     // Restored: visible as paused at the saved position; no
                     // audio until a connect/manual resume asks for it.
                     self.state = PlayState::Paused;
+                    self.backend.set_paused(true);
                     self.resume_at = Some(ResumeAt {
                         position: Duration::from_secs_f64(position.max(0.0)),
                         wanted: was_playing,
@@ -494,6 +501,9 @@ impl Actor {
     fn stop_now(&mut self) {
         self.state = PlayState::Stopped;
         self.backend.flush();
+        // Phase 10: an idle pacer would keep encoding silence at 50 fps
+        // (~2% of a core); park it until playback starts again.
+        self.backend.set_paused(true);
         self.chained.clear();
         self.pending_play = None;
         self.current_file = None;
@@ -526,12 +536,27 @@ impl Actor {
     }
 
     fn start_fetch(&mut self, id: EntryId) {
-        if self.fetching.contains(&id) {
+        if self.fetching.contains(&id) || self.prefetched.contains_key(&id) {
             return;
         }
         let Some(entry) = self.find_entry(id) else {
             return;
         };
+        // Duplicate queue entries (repeat loops, re-enqueues) share one
+        // source buffer: alias the cached Arc instead of downloading again.
+        let track_id = entry.track.id.clone();
+        if let Some(shared) = self
+            .prefetched
+            .iter()
+            .find(|(eid, _)| {
+                self.find_entry(**eid).map(|e| e.track.id == track_id) == Some(true)
+            })
+            .map(|(_, f)| std::sync::Arc::clone(f))
+        {
+            tracing::debug!("player: entry {id} shares cached bytes of {track_id}");
+            self.prefetched.insert(id, shared);
+            return;
+        }
         self.fetching.insert(id);
         tracing::debug!("player: fetching entry {id}");
         let fetcher = Arc::clone(&self.fetcher);
@@ -551,6 +576,7 @@ impl Actor {
                     file.data.len() / 1_048_576,
                     file.transcoded
                 );
+                self.last_error = None;
                 let file = Arc::new(file);
                 self.prefetched.insert(id, Arc::clone(&file));
                 if self.pending_play.map_or(false, |(p, _)| p == id)
@@ -562,6 +588,11 @@ impl Actor {
             }
             Err(e) => {
                 tracing::warn!("fetch for queue entry {id} failed: {e}");
+                let title = self
+                    .find_entry(id)
+                    .map(|q| q.track.title)
+                    .unwrap_or_default();
+                self.last_error = Some(format!("fetch failed for {title:?}: {e:#}"));
                 self.prefetched.remove(&id);
                 if self.pending_play.map_or(false, |(p, _)| p == id) {
                     self.pending_play = None;
@@ -604,6 +635,14 @@ impl Actor {
                 self.chained.remove(&audible);
             }
         }
+
+        // Phase 10: bound the source-byte cache. Whole files are buffered
+        // (a hi-res FLAC is ~190 MB), so keep only the current and the next
+        // entry; stale prefetches are pure memory growth.
+        let cur_id = self.queue.current().map(|e| e.id);
+        let next_id = self.upcoming();
+        self.prefetched
+            .retain(|id, _| Some(*id) == cur_id || Some(*id) == next_id);
 
         // Prefetch + chain the upcoming entry. Chained audio starts exactly
         // when the running decode retires — the gapless hand-off point.
@@ -713,6 +752,7 @@ impl Actor {
             volume: self.backend.volume(),
             connection: cur.connection,
             presence: cur.presence,
+            last_error: self.last_error.clone(),
         };
         drop(cur);
         let _ = self.out.send(snap);

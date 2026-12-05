@@ -22,6 +22,9 @@ pub struct PacerControls {
     volume: Arc<AtomicU32>, // percent * 100 (10_000 = 100%)
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Live counters (also returned via PacerStats at shutdown).
+    sent: Arc<std::sync::atomic::AtomicU64>,
+    underruns: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PacerControls {
@@ -30,7 +33,17 @@ impl PacerControls {
             volume: Arc::new(AtomicU32::new(volume_percent * 100)),
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            sent: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            underruns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// (frames_sent, underrun_frames) — live view for the web/soak.
+    pub fn live_stats(&self) -> (u64, u64) {
+        (
+            self.sent.load(Ordering::Relaxed),
+            self.underruns.load(Ordering::Relaxed),
+        )
     }
 
     /// `percent` is 0..=100 (values above 100 are allowed as pre-boost).
@@ -114,7 +127,8 @@ pub fn run(
             // Keep the schedule anchored to wall-clock while paused so that
             // resume does not fire a burst of overdue frames.
             due = now + Duration::from_millis(TICK_MS);
-            std::thread::sleep(Duration::from_millis(TICK_MS / 2));
+            // Parked: wake rarely, resume latency stays well under a frame.
+            std::thread::sleep(Duration::from_millis(50));
             continue;
         }
         if due > now {
@@ -134,6 +148,7 @@ pub fn run(
             }
             if popped > 0 || stats.sent > 0 {
                 stats.underrun_frames += 1;
+                controls.underruns.fetch_add(1, Ordering::Relaxed);
             }
         }
         let target = gain_curve(controls.volume());
@@ -145,6 +160,7 @@ pub fn run(
             }
         }
 
+        controls.sent.fetch_add(1, Ordering::Relaxed);
         match enc.encode_frame(&pcm) {
             Ok(pkt) => {
                 let at = Instant::now();

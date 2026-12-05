@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     let cfg = Config::from_env()?;
     println!("WEB-config {}", cfg.describe());
 
-    let jf = Arc::new(Jellyfin::connect(&cfg).await?);
+    let jf = Arc::new(Jellyfin::connect_retry(&cfg, 5, Duration::from_secs(3)).await?);
 
     // audio pipeline
     let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
     );
 
     // web GUI/API
-    let _web = web::spawn(&cfg, player.clone(), sup.clone(), Arc::clone(&jf)).await?;
+    let _web = web::spawn(&cfg, player.clone(), sup.clone(), Arc::clone(&jf), backend.clone()).await?;
     println!("WEB-listening http://{}", cfg.web_bind);
 
     // lifecycle: SIGTERM -> clean shutdown; periodic alive marker.
@@ -149,8 +149,14 @@ async fn main() -> Result<()> {
         let t = Arc::clone(&term);
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
-            if let Ok(mut s) = signal(SignalKind::terminate()) {
-                while s.recv().await.is_some() {
+            if let Ok(mut term) = signal(SignalKind::terminate())
+                && let Ok(mut int) = signal(SignalKind::interrupt())
+            {
+                loop {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
                     t.store(true, Ordering::Relaxed);
                 }
             }

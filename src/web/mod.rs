@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::config::Config;
 use crate::jellyfin::Jellyfin;
-use crate::player::{PlayerHandle, Snapshot};
+use crate::player::{AudioBackend, PlayerHandle, Snapshot};
 use crate::ts::SupervisorHandle;
 
 /// Shared handler state (all cheap clones).
@@ -38,6 +38,7 @@ pub struct WebState {
     pub secret: Arc<Vec<u8>>,
     pub player: PlayerHandle,
     pub sup: SupervisorHandle,
+    pub backend: AudioBackend,
     pub jf: Arc<Jellyfin>,
     pub version: &'static str,
 }
@@ -121,6 +122,7 @@ pub async fn spawn(
     player: PlayerHandle,
     sup: SupervisorHandle,
     jf: Arc<Jellyfin>,
+    backend: AudioBackend,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let mut secret = [0u8; 32];
     use rand::Rng as _;
@@ -130,6 +132,7 @@ pub async fn spawn(
         secret: Arc::new(secret.to_vec()),
         player,
         sup,
+        backend,
         jf,
         version: env!("CARGO_PKG_VERSION"),
     };

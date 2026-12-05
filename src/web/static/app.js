@@ -51,6 +51,7 @@ function render(s) {
     $("st-presence").textContent = pres;
   }
   $("st-state").textContent = s.state;
+  if (s.error && (!last || last.error !== s.error)) toast("⚠ " + s.error);
   if (!last || last.override !== s.override) {
     if (s.override) $("st-override").textContent = s.override;
   }

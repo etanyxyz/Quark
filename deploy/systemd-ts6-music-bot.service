@@ -1,0 +1,18 @@
+[Unit]
+Description=TS6 Music Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ts6music
+WorkingDirectory=/opt/ts6-music-bot
+EnvironmentFile=/opt/ts6-music-bot/.env
+ExecStart=/opt/ts6-music-bot/ts6-music-bot
+Restart=on-failure
+RestartSec=5
+# Clean state save on stop (SIGTERM is handled).
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

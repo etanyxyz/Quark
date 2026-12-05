@@ -489,6 +489,7 @@ mod tests {
             repeat: RepeatMode::One,
             connection: ConnStatus::Connected,
             presence: crate::player::Presence::Occupied,
+            last_error: None,
         };
         let np = now_playing(&s);
         assert!(np.starts_with("▶ First — Band [1:05/4:23]"), "np: {np}");
