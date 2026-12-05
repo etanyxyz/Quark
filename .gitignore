@@ -4,3 +4,5 @@ PLAN.md
 AGENT.md
 /data
 *.log
+/.ts-test-server
+scripts/sync.sh
