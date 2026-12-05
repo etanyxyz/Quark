@@ -6,3 +6,4 @@ pub mod audio;
 pub mod jellyfin;
 pub mod player;
 pub mod ts;
+pub mod web;

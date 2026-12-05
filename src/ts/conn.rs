@@ -47,6 +47,9 @@ pub struct SupervisorOpts {
 pub struct SupervisorHandle {
     up: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    /// Manual override from the web GUI: -1 = follow presence, 0 = force down,
+    /// 1 = force up. Overrides stay until replaced (or cleared).
+    manual: Arc<std::sync::atomic::AtomicI8>,
 }
 
 impl SupervisorHandle {
@@ -54,10 +57,39 @@ impl SupervisorHandle {
     pub fn set_want_up(&self, v: bool) {
         self.up.store(v, Ordering::SeqCst);
     }
+
+    /// Web override: `Some(true)` stay up, `Some(false)` stay down,
+    /// `None` hand control back to presence.
+    pub fn set_override(&self, v: Option<bool>) {
+        let code = match v {
+            None => -1,
+            Some(false) => 0,
+            Some(true) => 1,
+        };
+        self.manual.store(code, Ordering::SeqCst);
+    }
+
+    pub fn override_state(&self) -> Option<bool> {
+        match self.manual.load(Ordering::SeqCst) {
+            -1 => None,
+            0 => Some(false),
+            _ => Some(true),
+        }
+    }
+
+    /// Effective up/down intent (override wins over presence).
+    pub fn want_up(&self) -> bool {
+        match self.override_state() {
+            Some(v) => v,
+            None => self.up.load(Ordering::SeqCst),
+        }
+    }
+
     /// Request a clean exit (the session tears down, then the task returns).
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.up.store(false, Ordering::SeqCst);
+        self.set_override(Some(false));
     }
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
@@ -77,6 +109,7 @@ pub fn spawn_supervisor(
     let handle = SupervisorHandle {
         up: Arc::new(AtomicBool::new(opts.mode == PresenceMode::Connected)),
         shutdown: Arc::new(AtomicBool::new(false)),
+        manual: Arc::new(std::sync::atomic::AtomicI8::new(-1)),
     };
     let ctl = handle.clone();
     let task = tokio::spawn(async move {
@@ -121,10 +154,18 @@ async fn run(
             return;
         }
         // Query mode: wait until presence says humans are here.
-        if opts.mode == PresenceMode::Query && !ctl.up.load(Ordering::SeqCst) {
-            let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            continue;
+        if opts.mode == PresenceMode::Query {
+            let want = ctl.want_up();
+            let _ = player.send(Command::SetPresence(if want {
+                Presence::Occupied
+            } else {
+                Presence::Empty
+            }));
+            if !want {
+                let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
         }
         let _ = player.send(Command::SetConnection(ConnStatus::Connecting));
         match session(&opts, &ctl, &player, &backend, audio_rx, &own_dbid_tx).await {
@@ -284,7 +325,7 @@ async fn session(
                     }
                 }
                 if ctl.shutdown_requested() { break SessionEnd::WantedDown; }
-                if opts.mode == PresenceMode::Query && !ctl.up.load(Ordering::SeqCst) {
+                if opts.mode == PresenceMode::Query && !ctl.want_up() {
                     // Humans gone (grace already applied by presence task).
                     break SessionEnd::WantedDown;
                 }

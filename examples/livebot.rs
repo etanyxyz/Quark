@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
             }
             true
         })?;
-    let fetcher = Arc::new(JellyfinFetcher { jf });
+    let fetcher = Arc::new(JellyfinFetcher { jf: Arc::new(jf) });
     let (player, _ptask): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), vol);
 
     // --- presence + supervisor ---

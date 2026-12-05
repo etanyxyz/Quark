@@ -96,7 +96,7 @@ async fn main() -> Result<()> {
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (backend, threads): (AudioBackend, BackendThreads) =
         AudioBackend::spawn(128_000, 70, move |pkt| ptx.send(pkt.to_vec()).is_ok())?;
-    let fetcher = Arc::new(JellyfinFetcher { jf });
+    let fetcher = Arc::new(JellyfinFetcher { jf: Arc::new(jf) });
     let (player, _task): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), 70);
 
     // --- script ---

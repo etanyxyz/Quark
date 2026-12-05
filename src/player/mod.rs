@@ -632,7 +632,7 @@ impl Actor {
 
 /// Production [`Fetcher`]: Jellyfin bytes via the Phase 3 source pipeline.
 pub struct JellyfinFetcher {
-    pub jf: crate::jellyfin::Jellyfin,
+    pub jf: std::sync::Arc<crate::jellyfin::Jellyfin>,
 }
 
 impl Fetcher for JellyfinFetcher {

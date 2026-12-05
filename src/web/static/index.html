@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TS6 Music Bot</title>
+<link rel="stylesheet" href="/assets/style.css">
+<script src="/assets/htmx.min.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>TS6 Music Bot</h1>
+  <span id="conn-pill" class="pill off">…</span>
+</header>
+
+<main>
+  <nav id="tabs" role="tablist">
+    <button class="tab active" data-view="queue">Queue</button>
+    <button class="tab" data-view="library">Library</button>
+    <button class="tab" data-view="status">Status</button>
+  </nav>
+
+  <section id="view-queue" class="view active">
+    <div class="row-head">
+      <span>#</span><span>Title</span><span class="grow"></span><span></span>
+    </div>
+    <ol id="queue-list"></ol>
+    <p id="queue-empty" class="muted">Queue is empty — pick something from the Library.</p>
+    <button id="clear-queue" class="ghost danger" hx-post="/api/queue/clear" hx-input-json="{}" hidden>Clear queue</button>
+  </section>
+
+  <section id="view-library" class="view">
+    <div id="lib-crumbs"><button id="lib-back" class="ghost" hidden>&larr; back</button></div>
+    <div id="lib-tabs" class="seg">
+      <button class="seg-b active" data-kind="albums">Albums</button>
+      <button class="seg-b" data-kind="artists">Artists</button>
+      <button class="seg-b" data-kind="playlists">Playlists</button>
+    </div>
+    <form id="search-form" autocomplete="off">
+      <input id="search-input" type="search" placeholder="search tracks…">
+      <button type="submit">Go</button>
+    </form>
+    <div id="lib-grid" class="grid"></div>
+    <div id="lib-pager">
+      <button id="pg-prev" class="ghost">←</button>
+      <span id="pg-num">1</span>
+      <button id="pg-next" class="ghost">→</button>
+    </div>
+  </section>
+
+  <section id="view-status" class="view">
+    <table class="kv">
+      <tr><th>TeamSpeak</th><td><span id="st-conn">…</span></td></tr>
+      <tr><th>Presence</th><td><span id="st-presence">…</span></td></tr>
+      <tr><th>Playback</th><td><span id="st-state">…</span></td></tr>
+      <tr><th>Mode override</th><td><span id="st-override">auto</span></td></tr>
+      <tr><th>Bot version</th><td><span id="st-version">…</span></td></tr>
+    </table>
+    <div class="btnrow">
+      <button hx-post="/api/bot/connect" hx-input-json="{}">Connect now</button>
+      <button hx-post="/api/bot/disconnect" hx-input-json="{}">Disconnect</button>
+      <button hx-post="/api/bot/auto" hx-input-json="{}">Auto</button>
+    </div>
+    <div class="btnrow">
+      <button hx-post="/logout" hx-input-json="{}" class="ghost">Log out</button>
+    </div>
+  </section>
+</main>
+
+<footer id="nowplaying">
+  <img id="np-cover" alt="" src="" hidden>
+  <div id="np-meta">
+    <div class="np-lines">
+      <span id="np-title" class="np-title">Nothing playing</span>
+      <span id="np-sub" class="np-sub"></span>
+    </div>
+    <div class="seekrow">
+      <span id="np-cur" class="time">0:00</span>
+      <input id="seek" type="range" min="0" max="100" value="0" step="0.1">
+      <span id="np-dur" class="time">0:00</span>
+    </div>
+  </div>
+  <div id="np-controls">
+    <button title="previous"  hx-post="/api/player/prev"  hx-input-json="{}">&#9198;</button>
+    <button id="btn-play" title="play/pause">&#9199;</button>
+    <button title="next"     hx-post="/api/player/next"  hx-input-json="{}">&#9197;</button>
+    <button title="stop"     hx-post="/api/player/stop"  hx-input-json="{}">&#9209;</button>
+    <label class="vol">vol<input id="volume" type="range" min="0" max="100" value="60"></label>
+    <button id="btn-shuffle" class="tog" title="shuffle">⇄</button>
+    <button id="btn-repeat" class="tog" title="repeat">↻</button>
+  </div>
+</footer>
+
+<div id="toast" hidden></div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

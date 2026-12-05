@@ -1,0 +1,399 @@
+//! JSON REST handlers (PLAN.md Phase 6 route table).
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures::future::join_all;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::jellyfin::models::Track;
+use crate::player::{Command, ConnStatus, PlayState, Presence, RepeatMode, Snapshot};
+
+use super::WebState;
+
+pub(crate) fn err(status: StatusCode, msg: impl std::fmt::Display) -> Response {
+    (status, Json(json!({ "error": msg.to_string() }))).into_response()
+}
+
+fn internal(e: anyhow::Error) -> Response {
+    tracing::warn!("api: {e:#}");
+    err(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+}
+
+pub(crate) fn track_val(t: &Track) -> Value {
+    json!({
+        "id": t.id,
+        "title": t.title,
+        "artists": t.artists,
+        "album": t.album,
+        "duration": t.duration.as_secs_f64(),
+        "cover": t.cover_item_id,
+        "container": t.container,
+        "size_mb": t.size_bytes.map(|s| s as f64 / 1_048_576.0),
+    })
+}
+
+/// The single state document the UI (and SSE) renders from.
+pub(crate) fn state_json(s: &Snapshot) -> Value {
+    json!({
+        "state": match s.state {
+            PlayState::Stopped => "stopped",
+            PlayState::Playing => "playing",
+            PlayState::Paused => "paused",
+        },
+        "position": s.position.as_secs_f64(),
+        "current": s.current.as_ref().map(|e| json!({
+            "id": e.id,
+            "track": track_val(&e.track),
+        })),
+        "queue": s.queue.iter().map(|e| json!({
+            "id": e.id,
+            "track": track_val(&e.track),
+        })).collect::<Vec<_>>(),
+        "shuffle": s.shuffle,
+        "repeat": match s.repeat {
+            RepeatMode::Off => "off",
+            RepeatMode::One => "one",
+            RepeatMode::All => "all",
+        },
+        "volume": s.volume,
+        "connection": match s.connection {
+            ConnStatus::Disconnected => "disconnected",
+            ConnStatus::Connecting => "connecting",
+            ConnStatus::Connected => "connected",
+        },
+        "presence": match s.presence {
+            Presence::Unknown => "unknown",
+            Presence::Empty => "empty",
+            Presence::Occupied => "occupied",
+        },
+    })
+}
+
+fn ok_state(st: &WebState) -> Response {
+    Json(state_json(&st.player.snapshot())).into_response()
+}
+
+async fn cmd(st: &WebState, c: Command) -> Response {
+    if st.player.send(c).is_err() {
+        return err(StatusCode::GONE, "player actor gone");
+    }
+    // The actor processes asynchronously; give it a beat so the returned
+    // state reflects this command (the UI would catch up via SSE anyway).
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    ok_state(st)
+}
+
+
+// ---------- player ----------
+
+pub(crate) async fn player_action(
+    State(st): State<WebState>,
+    Path(action): Path<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    // "play" consumes {ids[], start?}; the others take no body.
+    if action == "play" {
+        let Json(v) = body.unwrap_or_else(|_| Json(Value::Null));
+        let Some(ids) = v.get("ids").and_then(Value::as_array) else {
+            return err(StatusCode::BAD_REQUEST, "ids[] required");
+        };
+        let ids: Vec<String> =
+            ids.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        let start = v.get("start").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(0);
+        let tracks = match fetch_tracks(&st, &ids).await {
+            Ok(t) => t,
+            Err(e) => return internal(e),
+        };
+        if tracks.is_empty() {
+            return err(StatusCode::BAD_REQUEST, "no playable tracks");
+        }
+        return cmd(&st, Command::Play { tracks, start }).await;
+    }
+    let c = match action.as_str() {
+        "pause" => Command::Pause,
+        "resume" => Command::Resume,
+        "toggle" => Command::TogglePause,
+        "stop" => Command::Stop,
+        "next" => Command::Next,
+        "prev" => Command::Prev,
+        other => return err(StatusCode::NOT_FOUND, format!("unknown action {other}")),
+    };
+    cmd(&st, c).await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SeekBody {
+    position_secs: f64,
+}
+
+pub(crate) async fn player_seek(
+    State(st): State<WebState>,
+    Json(body): Json<SeekBody>,
+) -> Response {
+    if !body.position_secs.is_finite() || body.position_secs < 0.0 {
+        return err(StatusCode::BAD_REQUEST, "bad position");
+    }
+    cmd(&st, Command::Seek { secs: body.position_secs }).await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VolumeBody {
+    volume: u32,
+}
+
+pub(crate) async fn player_volume(
+    State(st): State<WebState>,
+    Json(body): Json<VolumeBody>,
+) -> Response {
+    if body.volume > 100 {
+        return err(StatusCode::BAD_REQUEST, "volume is 0..=100");
+    }
+    cmd(&st, Command::Volume { percent: body.volume }).await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModeBody {
+    shuffle: Option<bool>,
+    repeat: Option<String>,
+}
+
+pub(crate) async fn player_mode(
+    State(st): State<WebState>,
+    Json(body): Json<ModeBody>,
+) -> Response {
+    if let Some(on) = body.shuffle
+        && let Err(e) = st.player.send(Command::Shuffle { on })
+    {
+        return internal(e);
+    }
+    if let Some(r) = body.repeat.as_deref() {
+        let mode = match r {
+            "off" => RepeatMode::Off,
+            "one" => RepeatMode::One,
+            "all" => RepeatMode::All,
+            other => return err(StatusCode::BAD_REQUEST, format!("unknown repeat {other}")),
+        };
+        if let Err(e) = st.player.send(Command::Repeat { mode }) {
+            return internal(e);
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    ok_state(&st)
+}
+
+// ---------- queue ----------
+
+pub(crate) async fn queue(State(st): State<WebState>) -> Response {
+    ok_state(&st)
+}
+
+pub(crate) async fn queue_add(
+    State(st): State<WebState>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(v) = body.unwrap_or_else(|_| Json(json!({})));
+    let Some(ids) = v.get("ids").and_then(Value::as_array) else {
+        return err(StatusCode::BAD_REQUEST, "ids[] required");
+    };
+    let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let where_ = v.get("where").and_then(Value::as_str).unwrap_or("end");
+    let tracks = match fetch_tracks(&st, &ids).await {
+        Ok(t) => t,
+        Err(e) => return internal(e),
+    };
+    if tracks.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "no valid tracks");
+    }
+    let p = match where_ {
+        "end" => crate::player::EnqueueMode::End,
+        "next" => crate::player::EnqueueMode::Next,
+        "now" => crate::player::EnqueueMode::Now,
+        other => return err(StatusCode::BAD_REQUEST, format!("unknown where {other}")),
+    };
+    cmd(&st, Command::Enqueue { tracks, mode: p }).await
+}
+
+pub(crate) async fn queue_del(
+    State(st): State<WebState>,
+    Path(index): Path<usize>,
+) -> Response {
+    let s = st.player.snapshot();
+    let Some(entry) = s.queue.get(index) else {
+        return err(StatusCode::NOT_FOUND, "no such queue index");
+    };
+    let id = entry.id;
+    cmd(&st, Command::Remove { id }).await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MoveBody {
+    from: usize,
+    to: usize,
+}
+
+pub(crate) async fn queue_move(
+    State(st): State<WebState>,
+    Json(body): Json<MoveBody>,
+) -> Response {
+    let s = st.player.snapshot();
+    let Some(entry) = s.queue.get(body.from) else {
+        return err(StatusCode::NOT_FOUND, "no such from index");
+    };
+    let id = entry.id;
+    cmd(&st, Command::Move { id, to: body.to }).await
+}
+
+pub(crate) async fn queue_clear(State(st): State<WebState>) -> Response {
+    cmd(&st, Command::Clear).await
+}
+
+// ---------- library ----------
+
+#[derive(Deserialize)]
+pub(crate) struct PageQ {
+    #[serde(default)]
+    page: Option<u32>,
+}
+
+pub(crate) async fn library_list(
+    State(st): State<WebState>,
+    Path(kind): Path<String>,
+    Query(q): Query<PageQ>,
+) -> Response {
+    let start = q.page.unwrap_or(0).saturating_sub(1) * 30;
+    let out: Result<Value, anyhow::Error> = match kind.as_str() {
+        "artists" => {
+            let rows = st.jf.artists(start, 30, None).await;
+            rows.map(|r| json!({ "items": r.into_iter().map(|a| json!({"id": a.id, "name": a.name})).collect::<Vec<_>>() }))
+        }
+        "albums" => {
+            let rows = st.jf.albums(start, 30, None).await;
+            rows.map(|r| json!({ "items": r.into_iter().map(|a| album_val(&a)).collect::<Vec<_>>() }))
+        }
+        "playlists" => {
+            let rows = st.jf.playlists(start, 30).await;
+            rows.map(|r| json!({ "items": r.into_iter().map(|p| json!({"id": p.id, "name": p.name, "count": p.item_count})).collect::<Vec<_>>() }))
+        }
+        other => return err(StatusCode::NOT_FOUND, format!("unknown library kind {other}")),
+    };
+    match out {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+fn album_val(a: &crate::jellyfin::models::Album) -> Value {
+    json!({
+        "id": a.id,
+        "title": a.title,
+        "artists": a.artists,
+        "cover": a.cover_item_id,
+        "count": a.track_count,
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchQ {
+    q: String,
+}
+
+pub(crate) async fn library_search(
+    State(st): State<WebState>,
+    Query(q): Query<SearchQ>,
+) -> Response {
+    match st.jf.search(&q.q, 0, 50).await {
+        Ok(tracks) => Json(json!({
+            "items": tracks.iter().map(track_val).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+pub(crate) async fn library_tracks(
+    State(st): State<WebState>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Response {
+    let out = match kind.as_str() {
+        "albums" => st.jf.album_tracks(&id).await,
+        "playlists" => st.jf.playlist_tracks(&id).await,
+        other => {
+            return err(StatusCode::NOT_FOUND, format!("no tracks for {other}"));
+        }
+    };
+    match out {
+        Ok(tracks) => Json(json!({
+            "items": tracks.iter().map(track_val).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+pub(crate) async fn cover(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+) -> Response {
+    match st.jf.cover(&id, 400).await {
+        Ok(Some(bytes)) => {
+            let ctype = if bytes.starts_with(b"RIFF") {
+                "image/webp"
+            } else if bytes.starts_with(b"\x89PNG") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            (
+                [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "public, max-age=86400")],
+                bytes.to_vec(),
+            )
+                .into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+// ---------- status + bot override ----------
+
+pub(crate) async fn status(State(st): State<WebState>) -> Response {
+    let s = st.player.snapshot();
+    let mut v = state_json(&s);
+    v["version"] = json!(st.version);
+    v["override"] = json!(match st.sup.override_state() {
+        None => "auto",
+        Some(true) => "connected",
+        Some(false) => "disconnected",
+    });
+    Json(v).into_response()
+}
+
+pub(crate) async fn bot_action(
+    State(st): State<WebState>,
+    Path(action): Path<String>,
+) -> Response {
+    match action.as_str() {
+        "connect" => st.sup.set_override(Some(true)),
+        "disconnect" => st.sup.set_override(Some(false)),
+        "auto" => st.sup.set_override(None),
+        other => return err(StatusCode::NOT_FOUND, format!("unknown bot action {other}")),
+    }
+    status(State(st)).await
+}
+
+
+/// Resolve Jellyfin ids to tracks, keeping input order; missing ones are
+/// skipped (a stale UI must not fail the whole request).
+async fn fetch_tracks(st: &WebState, ids: &[String]) -> anyhow::Result<Vec<Track>> {
+    let futs = ids.iter().map(|id| {
+        let jf = std::sync::Arc::clone(&st.jf);
+        let id = id.clone();
+        async move { jf.track(&id).await.ok() }
+    });
+    Ok(join_all(futs).await.into_iter().flatten().collect())
+}
