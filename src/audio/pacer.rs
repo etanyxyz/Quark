@@ -25,6 +25,7 @@ pub struct PacerControls {
     /// Live counters (also returned via PacerStats at shutdown).
     sent: Arc<std::sync::atomic::AtomicU64>,
     underruns: Arc<std::sync::atomic::AtomicU64>,
+    bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PacerControls {
@@ -35,14 +36,16 @@ impl PacerControls {
             stop: Arc::new(AtomicBool::new(false)),
             sent: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             underruns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    /// (frames_sent, underrun_frames) — live view for the web/soak.
-    pub fn live_stats(&self) -> (u64, u64) {
+    /// (frames_sent, underrun_frames, payload_bytes) — live view.
+    pub fn live_stats(&self) -> (u64, u64, u64) {
         (
             self.sent.load(Ordering::Relaxed),
             self.underruns.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
         )
     }
 
@@ -163,6 +166,9 @@ pub fn run(
         controls.sent.fetch_add(1, Ordering::Relaxed);
         match enc.encode_frame(&pcm) {
             Ok(pkt) => {
+                controls
+                    .bytes
+                    .fetch_add(pkt.len() as u64, Ordering::Relaxed);
                 let at = Instant::now();
                 if let Some(prev) = last_send {
                     let ms = at.duration_since(prev).as_millis() as u64;

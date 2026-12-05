@@ -42,6 +42,8 @@ pub struct SupervisorOpts {
     pub channel_password: Option<String>,
     pub mode: PresenceMode,
     pub resume_on_return: bool,
+    /// True: stereo "Opus Music" codec (music bot); false: mono Opus Voice.
+    pub music_codec: bool,
     /// Query mode only: seconds without humans before the bot may disconnect
     /// (presence task decides; the supervisor honours `up` flips).
     pub idle_grace: Duration,
@@ -467,7 +469,11 @@ async fn session(
                 Some(bytes) => {
                     let out = OutAudio::new(&AudioData::C2S {
                         id: 0,
-                        codec: CodecType::OpusVoice,
+                        codec: if opts.music_codec {
+                            CodecType::OpusMusic
+                        } else {
+                            CodecType::OpusVoice
+                        },
                         data: &bytes,
                     });
                     if con.send_audio(out).is_err() {

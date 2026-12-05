@@ -86,6 +86,26 @@ core encoding silence while stopped; the pacer is now parked when idle
 reused encoder buffer); the only per-frame allocation is the `Vec` handed to
 the send channel (~50 small allocations/s).
 
+## Audio quality
+
+TeamSpeak voice is **always Opus** — lossless is not possible in the protocol.
+What the bot does to get as close as it can:
+
+- **Direct play**: originals are fetched and decoded locally (no Jellyfin
+  transcode) unless the container is unsupported or `MAX_STATIC_MB` forces it.
+- **Bitrate**: the Opus encoder target is `AUDIO_BITRATE_KBPS` (default 192).
+  On the TS6 beta the channel codec quality 10 caps Opus Voice at **192 kbps**:
+  verified end-to-end that 128 and 192 reach listeners, while 320 is
+  **silently dropped** (packets sent, nothing received). libopus VBR averages
+  ~80% of the target. If your server allows more, raise it; if audio goes
+  silent, lower it or raise the channel's codec quality.
+- **Stereo**: TS has an "Opus Music" codec (stereo, codec 4). `AUDIO_CODEC=music`
+  enables it, but the TS6 6.0.0-beta14 server does **not forward** codec-4
+  packets to listeners (verified: 0 packets received, even after setting the
+  channel to `channel_codec=5, channel_codec_quality=10` via WebQuery), so the
+  default remains mono Opus Voice. On a server that forwards it (e.g. a stable
+  TS3 server, unverified here) stereo works without further changes.
+
 ## Web GUI and chat reference
 
 The GUI is a single page on `WEB_BIND`:
@@ -139,7 +159,9 @@ Copy `.env.example`-style values into `.env` (never commit it):
 | `IDLE_GRACE_SECS` | grace before disconnecting (default 60) |
 | `RESUME_ON_RETURN` | resume playback after a reconnect |
 | `DEFAULT_VOLUME` | initial volume 0–100 |
-| `MAX_STATIC_MB` | fetch originals below this size, transcode above |
+| `MAX_STATIC_MB` | fetch originals below this size, transcode above (default 2048 = effectively off) |
+| `AUDIO_BITRATE_KBPS` | Opus encoder target, 6–510 (default **192** = max the TS6 beta accepts for Opus Voice) |
+| `AUDIO_CODEC` | `voice` (default, mono Opus Voice) or `music` (stereo Opus Music — server must forward codec 4; the TS6 beta drops it, verified) |
 | `WEB_BIND`, `WEB_PASSWORD` | web GUI bind address and password |
 | `STATE_PATH` | persistence file (default `data/state.json`) |
 | `TS_AVATAR` | `0` disables avatar cover art |

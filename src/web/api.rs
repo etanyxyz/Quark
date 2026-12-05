@@ -366,8 +366,12 @@ pub(crate) async fn status(State(st): State<WebState>) -> Response {
     let s = st.player.snapshot();
     let mut v = state_json(&s);
     v["version"] = json!(st.version);
-    let (sent, underruns) = st.backend.stats();
-    v["audio"] = json!({ "frames_sent": sent, "underrun_frames": underruns });
+    let (sent, underruns, bytes) = st.backend.stats();
+    v["audio"] = json!({
+        "frames_sent": sent,
+        "underrun_frames": underruns,
+        "bytes_sent": bytes,
+    });
     v["override"] = json!(match st.sup.override_state() {
         None => "auto",
         Some(true) => "connected",

@@ -54,6 +54,10 @@ pub struct Config {
     /// (0/unset = always prefer static; set lower when the server transcodes
     /// faster than it streams big originals).
     pub max_static_mb: u64,
+    /// Opus encoder bitrate for the outgoing voice stream.
+    pub audio_bitrate_bps: u32,
+    /// Stereo music codec (TS "Opus Music") instead of mono Opus Voice.
+    pub music_codec: bool,
     pub presence_mode: PresenceMode,
 
     // Paths
@@ -113,6 +117,16 @@ impl Config {
         // Effectively off by default: static download only loses to transcode
         // on servers with slow disk but fast ffmpeg; operators opt in via env.
         let max_static_mb = parse_or("MAX_STATIC_MB", 2048)?;
+        let audio_bitrate_bps: u32 = {
+            let kbps: u32 = parse_or("AUDIO_BITRATE_KBPS", 192)?;
+            kbps.clamp(6, 510) * 1000
+        };
+        // TS6 beta: the server does not forward OpusMusic packets (verified:
+        // listeners receive nothing). Voice stays the default; music is
+        // opt-in for servers that do forward it.
+        let music_codec = optional("AUDIO_CODEC")
+            .map(|v| v.eq_ignore_ascii_case("music"))
+            .unwrap_or(false);
         let presence_mode = match optional("PRESENCE_MODE").as_deref() {
             Some("connected") => PresenceMode::Connected,
             _ => PresenceMode::Query,
@@ -143,6 +157,8 @@ impl Config {
             default_volume,
             max_track_mb,
             max_static_mb,
+            audio_bitrate_bps,
+            music_codec,
             presence_mode,
             data_dir,
         })
@@ -156,7 +172,7 @@ impl Config {
         };
         format!(
             "jellyfin={} auth={} | ts={}:{} {chan} nick=\"{}\" query={} | web={} | \
-             grace={}s resume={} vol={} cap={}MB presence={:?}",
+             grace={}s resume={} vol={} cap={}MB presence={:?} audio={}kbps/{}",
             self.jellyfin_url,
             auth_kind(self.jellyfin_api_key.as_deref(), self.jellyfin_username.as_deref()),
             self.ts_host,
@@ -169,6 +185,8 @@ impl Config {
             self.default_volume,
             self.max_track_mb,
             self.presence_mode,
+            self.audio_bitrate_bps / 1000,
+            if self.music_codec { "music" } else { "voice" },
         )
     }
 }

@@ -99,8 +99,8 @@ pub struct AudioBackend {
 }
 
 impl AudioBackend {
-    /// Live (frames_sent, underrun_frames) from the pacer.
-    pub fn stats(&self) -> (u64, u64) {
+    /// Live (frames_sent, underrun_frames, bytes) from the pacer.
+    pub fn stats(&self) -> (u64, u64, u64) {
         self.controls.live_stats()
     }
 
