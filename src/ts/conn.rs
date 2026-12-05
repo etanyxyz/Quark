@@ -212,10 +212,26 @@ async fn run(
 }
 
 /// Execute one chat reply on the live connection.
-fn send_chat(con: &mut Connection, reply: &ChatReply) -> Result<()> {
+fn send_chat(
+    con: &mut Connection,
+    reply: &ChatReply,
+    pending_uploads: &mut std::collections::HashMap<u16, (Vec<u8>, String)>,
+) -> Result<()> {
     match reply {
         ChatReply::Say { to, text } => {
             crate::ts::chat::send_text(con, text, *to)?;
+        }
+        ChatReply::Avatar { bytes, hash } => {
+            // Avatars live at the server root channel ("/avatar").
+            let handle = con.upload_file(
+                tsclientlib::ChannelId(0),
+                "/avatar",
+                None,
+                bytes.len() as u64,
+                true,
+                false,
+            )?;
+            pending_uploads.insert(handle.0, (bytes.clone(), hash.clone()));
         }
         ChatReply::Summon { client_id, channel } => {
             // WebQuery-resolved channel wins; bookkeeping is the fallback and
@@ -242,6 +258,30 @@ fn send_chat(con: &mut Connection, reply: &ChatReply) -> Result<()> {
             con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
         }
     }
+    Ok(())
+}
+
+/// Mark an uploaded avatar as current (`client_flag_avatar = md5 hex`).
+fn send_avatar_hash(con: &mut Connection, hash: &str) -> Result<()> {
+    let cmd = ts_bookkeeping::messages::c2s::OutClientUpdateMessage::new(
+        &mut std::iter::once(ts_bookkeeping::messages::c2s::OutClientUpdatePart {
+            name: None,
+            input_muted: None,
+            output_muted: None,
+            is_away: None,
+            away_message: None,
+            input_hardware_enabled: None,
+            output_hardware_enabled: None,
+            is_channel_commander: None,
+            avatar_hash: Some(std::borrow::Cow::Borrowed(hash)),
+            phonetic_name: None,
+            talk_power_request: None,
+            talk_power_request_message: None,
+            is_recording: None,
+            badges: None,
+        }),
+    );
+    con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
     Ok(())
 }
 
@@ -319,6 +359,10 @@ async fn session(
     // Drop anything buffered while the link was down.
     while audio_rx.try_recv().is_ok() {}
     let own_client = con.get_state().ok().map(|st| st.own_client);
+    // Phase 9: avatar uploads in flight (handle -> bytes + md5).
+    let mut pending_uploads: std::collections::HashMap<u16, (Vec<u8>, String)> =
+        std::collections::HashMap::new();
+    let (upload_done_tx, mut upload_done_rx) = mpsc::unbounded_channel::<String>();
 
     let mut occ = tokio::time::interval(OCCUPANCY_TICK);
     occ.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -363,6 +407,26 @@ async fn session(
                         }
                     }
                 }
+                Some(Ok(StreamItem::FileUpload(h, res))) => {
+                    if let Some((bytes, hash)) = pending_uploads.remove(&h.0) {
+                        let tx = upload_done_tx.clone();
+                        tokio::spawn(async move {
+                            use tokio::io::AsyncWriteExt;
+                            let mut stream = res.stream;
+                            if let Err(e) = stream.write_all(&bytes).await {
+                                tracing::warn!("supervisor: avatar write failed: {e}");
+                                return;
+                            }
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            let _ = tx.send(hash);
+                        });
+                    }
+                }
+                Some(Ok(StreamItem::FiletransferFailed(h, e))) => {
+                    pending_uploads.remove(&h.0);
+                    tracing::warn!("supervisor: file transfer failed: {e}");
+                }
                 Some(Ok(StreamItem::MessageEvent(
                     tsclientlib::InMessage::CommandError(e),
                 ))) => {
@@ -380,14 +444,24 @@ async fn session(
             },
             reply = chat_recv, if chat_on => match reply {
                 Some(r) => {
-                    tracing::debug!("supervisor: chat reply -> {r:?}");
-                    if let Err(e) = send_chat(&mut con, &r) {
+                    match &r {
+                        ChatReply::Avatar { bytes, .. } => {
+                            tracing::debug!("supervisor: avatar upload ({} bytes)", bytes.len());
+                        }
+                        other => tracing::debug!("supervisor: chat reply -> {other:?}"),
+                    }
+                    if let Err(e) = send_chat(&mut con, &r, &mut pending_uploads) {
                         tracing::warn!("supervisor: chat send failed: {e:#}");
-                    } else {
-                        tracing::debug!("supervisor: chat reply sent");
                     }
                 }
                 None => chat_rx = None, // chat task gone
+            },
+            hash = upload_done_rx.recv() => {
+                if let Some(hash) = hash
+                    && let Err(e) = send_avatar_hash(&mut con, &hash)
+                {
+                    tracing::warn!("supervisor: avatar flag failed: {e:#}");
+                }
             },
             pkt = audio_rx.recv() => match pkt {
                 Some(bytes) => {

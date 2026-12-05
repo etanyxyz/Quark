@@ -90,9 +90,9 @@ async fn main() -> Result<()> {
     let (chat_ev_tx, chat_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chat_out_tx, chat_out_rx) = tokio::sync::mpsc::unbounded_channel();
     ts6_music_bot::ts::spawn_chat(
-        ts6_music_bot::ts::ChatCtx::new(player.clone(), Arc::clone(&jf), chat_wq.take()),
+        ts6_music_bot::ts::ChatCtx::new(player.clone(), Arc::clone(&jf), chat_wq.clone()),
         chat_ev_rx,
-        chat_out_tx,
+        chat_out_tx.clone(),
     );
     // --- Phase 8: restore persisted state (never autoplays) ---
     let state_path = cfg.state_path.clone();
@@ -108,6 +108,16 @@ async fn main() -> Result<()> {
         Err(e) => tracing::warn!("persist: load failed: {e:#}"),
     }
     let _persist = ts6_music_bot::persist::spawn_watcher(player.clone(), state_path.clone());
+
+    // --- Phase 9: now-playing in TS (description + avatar) ---
+    let avatar_on = std::env::var("TS_AVATAR").map(|v| v != "0").unwrap_or(true);
+    ts6_music_bot::ts::nowplaying::spawn(
+        player.clone(),
+        Arc::clone(&jf),
+        chat_wq.clone(),
+        cfg.ts_nickname.clone(),
+        avatar_on.then(|| chat_out_tx.clone()),
+    );
 
     let (sup, sup_task) = spawn_supervisor(
         SupervisorOpts {

@@ -11,6 +11,7 @@ pub mod presence;
 
 pub use conn::{SupervisorHandle, SupervisorOpts, spawn_supervisor};
 pub mod chat;
+pub mod nowplaying;
 pub use chat::{ChatCtx, ChatEvent, ChatReply, spawn_chat};
 
 /// Build the supervisor-side chat plumbing from the assembly's channels.

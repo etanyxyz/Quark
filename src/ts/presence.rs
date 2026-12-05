@@ -193,6 +193,27 @@ impl WebQuery {
             && cid.is_none_or(|c| num_of(row, "cid") == Some(c))
     }
 
+    /// Connection id of the client with this nickname (first match).
+    pub async fn client_by_nick(&self, nick: &str) -> Result<Option<u16>> {
+        Ok(self
+            .command("clientlist")
+            .await?
+            .iter()
+            .find(|r| str_of(r, "client_nickname") == nick)
+            .and_then(|r| num_of(r, "clid"))
+            .map(|c| c as u16))
+    }
+
+    /// Set a client's description (needs query access; Phase 9 baseline).
+    pub async fn set_description(&self, clid: u16, text: &str) -> Result<()> {
+        self.command(&format!(
+            "clientedit?clid={clid}&client_description={}",
+            percent_encode(text)
+        ))
+        .await
+        .map(|_| ())
+    }
+
     /// Channel id of the client with this connection id (voice `clid`).
     pub async fn client_channel(&self, clid: u16) -> Result<Option<u64>> {
         Ok(self
@@ -267,6 +288,20 @@ impl WebQuery {
         }
         Ok(n)
     }
+}
+
+/// Minimal percent-encoding for query values (RFC 3986 unreserved set).
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `client_*` fields may come as numbers or numeric strings.

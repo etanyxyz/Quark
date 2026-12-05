@@ -46,6 +46,9 @@ pub enum ChatReply {
     /// misses clients that connected before it); None falls back to local
     /// bookkeeping in the supervisor.
     Summon { client_id: u16, channel: Option<u64> },
+    /// Phase 9: upload an avatar (resized cover art) and flag it. `hash` is
+    /// the md5 hex of `bytes`, which the server expects in `client_flag_avatar`.
+    Avatar { bytes: Vec<u8>, hash: String },
 }
 
 /// Parsed command (after the leading `!`).
