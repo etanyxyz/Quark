@@ -1,12 +1,10 @@
 //! TS6 Music Bot — Jellyfin → TeamSpeak 6.
 //! Phase 0: config + tracing + runtime bootstrap skeleton.
 
-mod config;
-
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
-use config::Config;
+use ts6_music_bot::config::Config;
 
 fn main() -> Result<()> {
     init_tracing();
