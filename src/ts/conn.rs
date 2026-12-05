@@ -1,0 +1,305 @@
+//! Connection supervisor (PLAN.md Phase 5).
+//!
+//! Owns the tsclientlib [`Connection`] lifecycle: connect + join home channel
+//! when presence says the bot should be up, run the session (forward Opus
+//! packets, pump events, watch for shutdown / presence going down), and
+//! reconnect with exponential backoff (cap 60 s) on failures. Clean shutdown
+//! flushes the audio threads like the Phase 1/3 examples do.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use futures::prelude::*;
+use tokio::sync::{mpsc, watch};
+use tsclientlib::{Connection, DisconnectOptions, Identity};
+use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
+
+use crate::config::{ChannelTarget, PresenceMode};
+use crate::player::{AudioBackend, Command, ConnStatus, PlayerHandle, Presence};
+
+/// Backoff sequence bounds (PLAN.md: exponential, cap 60 s).
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Floor for retries while the server reports us banned (see `run`).
+const BACKOFF_BAN: Duration = Duration::from_secs(20);
+/// Occupancy poll rate in connected mode (local data, cheap).
+const OCCUPANCY_TICK: Duration = Duration::from_secs(1);
+
+pub struct SupervisorOpts {
+    pub host: String,
+    pub port: u16,
+    pub nickname: String,
+    pub identity: Identity,
+    pub server_password: Option<String>,
+    pub channel: ChannelTarget,
+    pub channel_password: Option<String>,
+    pub mode: PresenceMode,
+    pub resume_on_return: bool,
+    /// Query mode only: seconds without humans before the bot may disconnect
+    /// (presence task decides; the supervisor honours `up` flips).
+    pub idle_grace: Duration,
+}
+
+/// Handle to steer the supervisor from outside.
+#[derive(Clone)]
+pub struct SupervisorHandle {
+    up: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl SupervisorHandle {
+    /// Presence engine: ask the bot to be connected (query mode).
+    pub fn set_want_up(&self, v: bool) {
+        self.up.store(v, Ordering::SeqCst);
+    }
+    /// Request a clean exit (the session tears down, then the task returns).
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.up.store(false, Ordering::SeqCst);
+    }
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+}
+
+/// Spawn the supervisor. `audio_rx` carries Opus packets from the pacer sink;
+/// the `own_dbid` sender reports the bot's client database id to the presence
+/// poller so it can exclude itself.
+pub fn spawn_supervisor(
+    opts: SupervisorOpts,
+    player: PlayerHandle,
+    backend: AudioBackend,
+    mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    own_dbid_tx: watch::Sender<Option<u64>>,
+) -> (SupervisorHandle, tokio::task::JoinHandle<()>) {
+    let handle = SupervisorHandle {
+        up: Arc::new(AtomicBool::new(opts.mode == PresenceMode::Connected)),
+        shutdown: Arc::new(AtomicBool::new(false)),
+    };
+    let ctl = handle.clone();
+    let task = tokio::spawn(async move {
+        run(opts, ctl, player, backend, &mut audio_rx, own_dbid_tx).await;
+    });
+    (handle, task)
+}
+
+/// Count humans in the same channel as the bot, using local bookkeeping.
+fn humans_in_channel(con: &Connection) -> u64 {
+    let Ok(state) = con.get_state() else {
+        return 0;
+    };
+    let Some(mine) = state.clients.get(&state.own_client) else {
+        return 0;
+    };
+    let chan = mine.channel;
+    state
+        .clients
+        .values()
+        .filter(|c| {
+            c.channel == chan
+                && c.client_type == tsclientlib::ClientType::Normal
+                && c.id != state.own_client
+        })
+        .count() as u64
+}
+
+async fn run(
+    opts: SupervisorOpts,
+    ctl: SupervisorHandle,
+    player: PlayerHandle,
+    backend: AudioBackend,
+    audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    own_dbid_tx: watch::Sender<Option<u64>>,
+) {
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        if ctl.shutdown_requested() {
+            tracing::info!("supervisor: shutdown");
+            let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
+            return;
+        }
+        // Query mode: wait until presence says humans are here.
+        if opts.mode == PresenceMode::Query && !ctl.up.load(Ordering::SeqCst) {
+            let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let _ = player.send(Command::SetConnection(ConnStatus::Connecting));
+        match session(&opts, &ctl, &player, &backend, audio_rx, &own_dbid_tx).await {
+            Ok(end) => match end {
+                SessionEnd::Gone => {
+                    tracing::info!("supervisor: player gone, exiting");
+                    let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
+                    return;
+                }
+                SessionEnd::WantedDown => backoff = BACKOFF_MIN,
+                SessionEnd::Failed | SessionEnd::Lost => {
+                    tracing::warn!("supervisor: link down, retry in {backoff:?}");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                }
+            },
+            Err(e) => {
+                // A flood-protection ban lengthens with aggressive reconnects:
+                // start slow until it clears, then resume normal escalation.
+                if e.to_string().contains("Banned") && backoff < BACKOFF_BAN {
+                    tracing::warn!("supervisor: banned by server, slowing retries");
+                    backoff = BACKOFF_BAN;
+                }
+                tracing::warn!("supervisor: connect failed ({e:#}), retry in {backoff:?}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
+        }
+    }
+}
+
+enum SessionEnd {
+    /// Presence (or shutdown) took us down on purpose.
+    WantedDown,
+    /// Handshake/join failed.
+    Failed,
+    /// Was up, then the link died.
+    Lost,
+    /// The player is gone (all handles dropped): stop the supervisor.
+    Gone,
+}
+
+/// Own database id from local bookkeeping; `None` until the client row lands
+/// in the map (it can lag the first event).
+fn own_client_dbid(con: &Connection) -> Option<u64> {
+    con.get_state()
+        .ok()
+        .and_then(|s| s.clients.get(&s.own_client).map(|c| c.database_id.0))
+}
+
+async fn session(
+    opts: &SupervisorOpts,
+    ctl: &SupervisorHandle,
+    player: &PlayerHandle,
+    backend: &AudioBackend,
+    audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    own_dbid_tx: &watch::Sender<Option<u64>>,
+) -> Result<SessionEnd> {
+    let addr = format!("{}:{}", opts.host, opts.port);
+    let mut builder = Connection::build(addr.as_str())
+        .name(opts.nickname.clone())
+        .identity(opts.identity.clone());
+    if let Some(p) = &opts.server_password {
+        builder = builder.password(p.clone());
+    }
+    match &opts.channel {
+        ChannelTarget::Name(n) => builder = builder.channel(n.clone()),
+        ChannelTarget::Id(i) => builder = builder.channel_id(tsclientlib::ChannelId(*i as u64)),
+    }
+    if let Some(p) = &opts.channel_password {
+        builder = builder.channel_password(p.clone());
+    }
+    let mut con = builder.connect()?;
+
+    // Initial state must arrive before we treat the link as live.
+    let got_first = {
+        let mut es = con.events();
+        es.next().await
+    };
+    match got_first {
+        Some(Ok(_)) => {}
+        _ => {
+            let _ = con.disconnect(DisconnectOptions::new());
+            return Ok(SessionEnd::Failed);
+        }
+    }
+    // The own-client row only materialises while events are pumped, so do not
+    // blind-wait here; the session loop's poll arm sends it as soon as known.
+    let own = own_client_dbid(&con);
+    let _ = own_dbid_tx.send(own);
+    tracing::info!("supervisor: connected to {addr} (own dbid {own:?})");
+    let _ = player.send(Command::SetConnection(ConnStatus::Connected));
+    if opts.resume_on_return {
+        let _ = player.send(Command::ResyncAfterReturn);
+    }
+    // Drop anything buffered while the link was down.
+    while audio_rx.try_recv().is_ok() {}
+
+    let mut occ = tokio::time::interval(OCCUPANCY_TICK);
+    occ.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Long-lived interval: a fresh 200 ms sleep per iteration would be reset
+    // by the 20 ms audio arm and starve the shutdown check (Phase 4 lesson).
+    let mut poll = tokio::time::interval(Duration::from_millis(200));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut empty_since: Option<Instant> = None;
+    let mut auto_paused = false;
+
+    let end: SessionEnd = loop {
+        // Same shape as examples/play.rs: the stream future owns the only
+        // borrow of `con`; select! drops it before other arms run, which is
+        // what makes `con.send_audio` in those arms borrow-check.
+        let events = con
+            .events()
+            .try_for_each(|_item| future::ready(Ok::<(), tsclientlib::Error>(())));
+        tokio::select! {
+            r = events => {
+                tracing::warn!("supervisor: event stream ended: {r:?}");
+                break SessionEnd::Lost;
+            }
+            pkt = audio_rx.recv() => match pkt {
+                Some(bytes) => {
+                    let out = OutAudio::new(&AudioData::C2S {
+                        id: 0,
+                        codec: CodecType::OpusVoice,
+                        data: &bytes,
+                    });
+                    if con.send_audio(out).is_err() {
+                        break SessionEnd::Lost;
+                    }
+                }
+                None => break SessionEnd::Gone, // player gone
+            },
+            _ = occ.tick(), if opts.mode == PresenceMode::Connected => {
+                let humans = humans_in_channel(&con);
+                if humans > 0 {
+                    empty_since = None;
+                    let _ = player.send(Command::SetPresence(Presence::Occupied));
+                    if auto_paused {
+                        auto_paused = false;
+                        let _ = player.send(Command::Resume);
+                    }
+                } else {
+                    let since = *empty_since.get_or_insert_with(Instant::now);
+                    let _ = player.send(Command::SetPresence(Presence::Empty));
+                    if !auto_paused && since.elapsed() >= opts.idle_grace {
+                        auto_paused = true;
+                        let _ = player.send(Command::AutoPause);
+                    }
+                }
+            }
+            _ = poll.tick() => {
+                // Keep the presence poller's self-exclusion fresh: the
+                // own-client row may have appeared only after connect.
+                if let Some(d) = own_client_dbid(&con) {
+                    if *own_dbid_tx.borrow() != Some(d) {
+                        let _ = own_dbid_tx.send(Some(d));
+                    }
+                }
+                if ctl.shutdown_requested() { break SessionEnd::WantedDown; }
+                if opts.mode == PresenceMode::Query && !ctl.up.load(Ordering::SeqCst) {
+                    // Humans gone (grace already applied by presence task).
+                    break SessionEnd::WantedDown;
+                }
+            }
+        }
+    };
+
+    let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
+    let _ = player.send(Command::SetPresence(Presence::Unknown));
+    // Keep publishing the dbid even after disconnect: the persistent identity
+    // reuses the same client_database_id, so the presence poller must still
+    // exclude the bot's lingering ghost row (self-reconnect loop otherwise).
+    let _ = con.disconnect(DisconnectOptions::new());
+    backend.flush();
+    // Phase 1 rule: let the server process the disconnect before reconnects.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    Ok(end)
+}

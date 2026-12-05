@@ -22,6 +22,8 @@ pub struct Args {
     pub max_big_gaps: usize,
     /// Free-text track search (play example).
     pub query: Option<String>,
+    /// Join as a mic-muted client (server delivers no voice to it).
+    pub mute: bool,
 }
 
 impl Args {
@@ -40,6 +42,7 @@ impl Args {
             no_tone: false,
             max_big_gaps: 0,
             query: None,
+            mute: false,
         };
         while let Some(k) = argv.next() {
             let mut v = || {
@@ -55,6 +58,7 @@ impl Args {
                 "--query" => out.query = Some(v()?),
                 "--no-tone" => out.no_tone = true,
                 "--max-big-gaps" => out.max_big_gaps = v()?.parse()?,
+                "--mute" => out.mute = true,
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
@@ -89,6 +93,7 @@ pub fn connect(args: &Args, id: Identity) -> Result<Connection> {
         .name(args.nick.clone())
         .identity(id)
         .channel(args.channel.clone())
+        .input_muted(args.mute)
         .connect()?;
     Ok(con)
 }

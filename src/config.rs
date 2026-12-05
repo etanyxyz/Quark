@@ -48,6 +48,10 @@ pub struct Config {
     pub resume_on_return: bool,
     pub default_volume: u8,
     pub max_track_mb: u64,
+    /// Tracks above this skip the static download and are transcoded instead
+    /// (0/unset = always prefer static; set lower when the server transcodes
+    /// faster than it streams big originals).
+    pub max_static_mb: u64,
     pub presence_mode: PresenceMode,
 
     // Paths
@@ -101,6 +105,9 @@ impl Config {
             v.clamp(0, 100) as u8
         };
         let max_track_mb = parse_or("MAX_TRACK_MB", 200)?;
+        // Effectively off by default: static download only loses to transcode
+        // on servers with slow disk but fast ffmpeg; operators opt in via env.
+        let max_static_mb = parse_or("MAX_STATIC_MB", 2048)?;
         let presence_mode = match optional("PRESENCE_MODE").as_deref() {
             Some("connected") => PresenceMode::Connected,
             _ => PresenceMode::Query,
@@ -129,6 +136,7 @@ impl Config {
             resume_on_return,
             default_volume,
             max_track_mb,
+            max_static_mb,
             presence_mode,
             data_dir,
         })

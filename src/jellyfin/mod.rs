@@ -47,6 +47,8 @@ pub struct Jellyfin {
     auth: Mutex<Auth>,
     cache: Mutex<TtlCache<QueryResult>>,
     max_track_bytes: u64,
+    /// Tracks larger than this skip the static download (see `source::fetch`).
+    pub max_static_bytes: u64,
 }
 
 impl Jellyfin {
@@ -76,6 +78,7 @@ impl Jellyfin {
             auth: Mutex::new(Auth::default()),
             cache: Mutex::new(TtlCache::new(CACHE_TTL, CACHE_MAX)),
             max_track_bytes: cfg.max_track_mb.saturating_mul(1024 * 1024).max(1),
+            max_static_bytes: cfg.max_static_mb.saturating_mul(1024 * 1024).max(1),
         };
         this.authenticate().await?;
         Ok(this)
@@ -484,6 +487,7 @@ mod tests {
             auth: Mutex::new(Auth::default()),
             cache: Mutex::new(TtlCache::new(CACHE_TTL, CACHE_MAX)),
             max_track_bytes: 1,
+            max_static_bytes: u64::MAX,
         };
         let h = jf.auth_header(Some("tok"));
         assert!(h.starts_with("MediaBrowser "));

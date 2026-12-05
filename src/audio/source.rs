@@ -84,11 +84,24 @@ pub fn probe_params(data: &[u8], ext: Option<&str>) -> SourceResult<(u32, usize)
 /// Download a track for playback: static stream first; if symphonia cannot
 /// decode it (or the original is over the size cap), ask Jellyfin to
 /// transcode to MP3 instead.
+///
+/// Hi-res FLAC originals can run 150-250 MB: buffering one whole before the
+/// first audible sample stalls playback. `Jellyfin::max_static_bytes`
+/// (`MAX_STATIC_MB`, default off) forces the smaller MP3 route for those —
+/// useful when the server transcodes faster than it reads from disk.
 pub async fn fetch(
     jf: &crate::jellyfin::Jellyfin,
     track: &crate::jellyfin::models::Track,
 ) -> Result<EncodedFile> {
     let ext = track.container.as_deref().map(|c| c.trim_start_matches('.').to_owned());
+    if track.size_bytes.is_some_and(|s| s > jf.max_static_bytes) {
+        tracing::info!(
+            "track {:?} is {} MB (> MAX_STATIC_MB), going straight to transcode",
+            track.title,
+            track.size_bytes.unwrap_or(0) / 1_048_576
+        );
+        return transcode(jf, track).await;
+    }
     let primary = jf.audio(&track.id).await;
     match primary {
         Ok(data) => match probe_params(&data, ext.as_deref()) {

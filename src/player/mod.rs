@@ -102,6 +102,12 @@ pub enum Command {
     Jump { pos: usize },
     /// Drop the whole queue and stop.
     Clear,
+    /// Presence-driven pause (PLAN Phase 5): distinguished from a manual
+    /// pause so `resume_on_return` can undo it.
+    AutoPause,
+    /// After a reconnect: replay the current entry from cached bytes and
+    /// undo an idle pause.
+    ResyncAfterReturn,
     /// Phase 5 integration points.
     SetConnection(ConnStatus),
     SetPresence(Presence),
@@ -180,6 +186,7 @@ impl Player {
             current_file: None,
             pending_play: None,
             state: PlayState::Stopped,
+            auto_paused: false,
             out: st,
             rx: cr,
         };
@@ -203,6 +210,8 @@ struct Actor {
     /// (entry, seek) waiting for its fetch to land.
     pending_play: Option<(EntryId, f64)>,
     state: PlayState,
+    /// Paused by the presence engine (idle), not by a user.
+    auto_paused: bool,
     out: watch::Sender<Snapshot>,
     rx: mpsc::UnboundedReceiver<ActorMsg>,
 }
@@ -245,21 +254,48 @@ impl Actor {
                 if self.state == PlayState::Playing {
                     self.state = PlayState::Paused;
                     self.backend.set_paused(true);
+                    self.auto_paused = false;
                 }
             }
             Command::Resume => {
                 if self.state == PlayState::Paused {
                     self.state = PlayState::Playing;
                     self.backend.set_paused(false);
+                    self.auto_paused = false;
                 }
             }
             Command::TogglePause => {
                 if self.state == PlayState::Paused {
                     self.state = PlayState::Playing;
                     self.backend.set_paused(false);
+                    self.auto_paused = false;
                 } else if self.state == PlayState::Playing {
                     self.state = PlayState::Paused;
                     self.backend.set_paused(true);
+                    self.auto_paused = false;
+                }
+            }
+            Command::AutoPause => {
+                if self.state == PlayState::Playing {
+                    self.state = PlayState::Paused;
+                    self.backend.set_paused(true);
+                    self.auto_paused = true;
+                }
+            }
+            Command::ResyncAfterReturn => {
+                // The link was down; the ring/pacer ran dry meanwhile. Only
+                // touch audio if we were playing or auto-paused (a manual
+                // pause survives a reconnect as a pause).
+                if self.state == PlayState::Playing
+                    || (self.state == PlayState::Paused && self.auto_paused)
+                {
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
+                    self.chained.clear();
+                    if let Some(e) = self.queue.current() {
+                        let id = e.id;
+                        self.start_entry(id, 0.0);
+                    }
                 }
             }
             Command::Stop => self.stop_now(),
@@ -380,10 +416,12 @@ impl Actor {
         self.chained.clear();
         self.pending_play = None;
         self.current_file = None;
+        self.auto_paused = false;
     }
 
     /// Play queue entry `id`: from cache when possible, else fetch first.
     fn start_entry(&mut self, id: EntryId, seek: f64) {
+        tracing::debug!("player: start entry {id} seek={seek:.1}s");
         self.chained.remove(&id);
         self.pending_play = Some((id, seek));
         if let Some(file) = self.prefetched.get(&id).cloned() {
@@ -395,6 +433,7 @@ impl Actor {
 
     fn replace_with(&mut self, id: EntryId, file: &Arc<EncodedFile>, seek: f64) {
         let dur = self.entry_duration(id);
+        tracing::info!("player: replace -> entry {id} dur={dur:.1}s seek={seek:.1}s");
         self.backend.play(PlayJob {
             entry_id: id,
             file: (**file).clone(),
@@ -413,6 +452,7 @@ impl Actor {
             return;
         };
         self.fetching.insert(id);
+        tracing::debug!("player: fetching entry {id}");
         let fetcher = Arc::clone(&self.fetcher);
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -425,6 +465,11 @@ impl Actor {
         self.fetching.remove(&id);
         match result {
             Ok(file) => {
+                tracing::debug!(
+                    "player: fetched entry {id} ({} MB, transcoded={})",
+                    file.data.len() / 1_048_576,
+                    file.transcoded
+                );
                 let file = Arc::new(file);
                 self.prefetched.insert(id, Arc::clone(&file));
                 if self.pending_play.map_or(false, |(p, _)| p == id)
@@ -488,6 +533,7 @@ impl Actor {
                 }
             } else if !self.chained.contains(&next_id) {
                 if let Some(file) = self.prefetched.get(&next_id).cloned() {
+                    tracing::debug!("player: chain entry {next_id}");
                     self.backend.chain(PlayJob {
                         entry_id: next_id,
                         file: (*file).clone(),
@@ -504,10 +550,12 @@ impl Actor {
         if p.finished && self.pending_play.is_none() && self.chained.is_empty() {
             match self.queue.advance_on_finish() {
                 Some(id) => {
+                    tracing::info!("player: current entry ran dry, auto-advance -> {id}");
                     self.state = PlayState::Playing;
                     self.start_entry(id, 0.0);
                 }
                 None => {
+                    tracing::info!("player: queue exhausted, stopping");
                     self.state = PlayState::Stopped;
                     self.backend.flush();
                 }
@@ -825,6 +873,53 @@ mod tests {
         .await;
         assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
         assert_eq!(s.state, PlayState::Playing);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn autopause_and_resync_after_return() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 5.0), ttrack(2, 5.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 1000, |s| {
+            s.state == PlayState::Playing && s.position > Duration::from_millis(200)
+        })
+        .await;
+        // Idle pause, then the link returns: auto-resume + restart current.
+        c.h.send(Command::AutoPause).unwrap();
+        let s = wait_for(&c.h, 500, |s| s.state == PlayState::Paused).await;
+        assert_eq!(s.state, PlayState::Paused);
+        c.h.send(Command::ResyncAfterReturn).unwrap();
+        let s = wait_for(&c.h, 1500, |s| {
+            s.state == PlayState::Playing && s.position < Duration::from_millis(1500)
+        })
+        .await;
+        assert_eq!(s.state, PlayState::Playing);
+        assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
+        // A manual pause must survive a return as a pause.
+        c.h.send(Command::Pause).unwrap();
+        wait_for(&c.h, 600, |s| s.state == PlayState::Paused).await;
+        c.h.send(Command::ResyncAfterReturn).unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let s = c.h.snapshot();
+        assert_eq!(s.state, PlayState::Paused, "manual pause survives reconnect");
+        assert_eq!(s.current.as_ref().map(|e| e.id), Some(1), "queue intact");
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn autopause_ignored_when_stopped() {
+        let c = ctx();
+        c.h.send(Command::AutoPause).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let s = c.h.snapshot();
+        assert_eq!(s.state, PlayState::Stopped);
+        c.h.send(Command::ResyncAfterReturn).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(c.h.snapshot().state, PlayState::Stopped);
         c.t.shutdown();
     }
 

@@ -1,0 +1,255 @@
+//! Phase 5 live assembly: Jellyfin fetcher + player actor + audio backend +
+//! connection supervisor + presence, driven entirely by `.env` config.
+//!
+//!   ./target/release/examples/livebot [lifespan_secs]
+//!
+//! Emits GATE-* log lines the gate script asserts on. In query mode the bot
+//! starts disconnected and only connects once a human shows up; in connected
+//! mode (PRESENCE_MODE=connected) it stays up and only pauses/resumes.
+
+mod tscommon;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::sync::watch;
+
+use ts6_music_bot::config::{Config, PresenceMode};
+use ts6_music_bot::jellyfin::Jellyfin;
+use ts6_music_bot::player::{
+    AudioBackend, BackendThreads, Command, JellyfinFetcher, PlayState, Player, PlayerHandle,
+};
+use ts6_music_bot::ts::{SupervisorOpts, WebQuery, spawn_presence, spawn_supervisor};
+
+use tscommon::load_or_create_identity;
+
+/// println! to a redirected file is block-buffered; gate markers must be
+/// visible to the polling script the instant they happen.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, $($t)*);
+        let _ = o.flush();
+    }};
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        "info,tsclientlib=warn,tsproto=warn,ts_bookkeeping=warn".into()
+    });
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+    dotenvy::dotenv().ok();
+    let cfg = Config::from_env()?;
+    let lifespan = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(90);
+    say!("GATE-config {}", cfg.describe());
+
+    // --- tracks for the first-connect autostart ---
+    let jf = Jellyfin::connect(&cfg).await?;
+    let albums = jf.albums(0, 1, None).await?;
+    let album = albums.first().context("no albums")?;
+    let mut tracks = jf.album_tracks(&album.id).await?;
+    let cap = cfg.max_track_mb * 1_048_576;
+    tracks.sort_by_key(|t| t.size_bytes.unwrap_or(u64::MAX));
+    let tracks: Vec<_> = tracks
+        .into_iter()
+        .filter(|t| t.size_bytes.is_none_or(|s| s < cap))
+        .take(2)
+        .collect();
+    anyhow::ensure!(tracks.len() == 2, "need two tracks");
+    say!(
+        "GATE-tracks {:?} + {:?}",
+        tracks[0].title, tracks[1].title
+    );
+    // PREWARM=1: read both originals once so the Jellyfin page cache is hot
+    // before the timed gate windows. Cold hi-res FLAC reads (disk-bound,
+    // ~70 s per 180 MB track) would otherwise masquerade as pipeline failures.
+    if std::env::var("PREWARM").is_ok_and(|v| v == "1") {
+        for t in &tracks {
+            let t0 = std::time::Instant::now();
+            match jf.audio(&t.id).await {
+                Ok(b) => say!(
+                    "GATE-prewarm {:?} {} MB in {:?}",
+                    t.title,
+                    b.len() / 1_048_576,
+                    t0.elapsed()
+                ),
+                Err(e) => say!("GATE-prewarm {:?} failed: {e:#}", t.title),
+            }
+        }
+    }
+
+    // --- audio pipeline ---
+    let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let link_up = Arc::new(AtomicBool::new(false));
+    let l2 = Arc::clone(&link_up);
+    let vol = cfg.default_volume as u32;
+    let (backend, threads): (AudioBackend, BackendThreads) =
+        AudioBackend::spawn(128_000, vol, move |pkt| {
+            // Drop while the link is down; keep the pacer alive.
+            if l2.load(Ordering::Relaxed) {
+                let _ = ptx.send(pkt.to_vec());
+            }
+            true
+        })?;
+    let fetcher = Arc::new(JellyfinFetcher { jf });
+    let (player, _ptask): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), vol);
+
+    // --- presence + supervisor ---
+    let (own_tx, own_rx) = watch::channel::<Option<u64>>(None);
+    let mut up_rx;
+    let _up_keep; // must stay alive or changed() errors immediately
+    match cfg.presence_mode {
+        PresenceMode::Query => {
+            let url = cfg.ts_query_url.clone().context("TS_QUERY_URL required")?;
+            let key = cfg.ts_query_api_key.clone().context("TS_QUERY_API_KEY required")?;
+            up_rx = spawn_presence(
+                Arc::new(WebQuery::new(&url, &key).with_bot_nick(&cfg.ts_nickname)),
+                Duration::from_secs(cfg.idle_grace_secs),
+                // ~5 s cadence (PLAN.md); the TS6 beta WebQuery listener
+                // degrades under 1 s polling + connection churn.
+                Duration::from_secs(5),
+                own_rx,
+                match &cfg.ts_channel {
+                    ts6_music_bot::config::ChannelTarget::Name(n) => {
+                        ts6_music_bot::ts::ChannelSel::Name(n.clone())
+                    }
+                    ts6_music_bot::config::ChannelTarget::Id(i) => {
+                        ts6_music_bot::ts::ChannelSel::Cid(*i as u64)
+                    }
+                },
+            );
+            _up_keep = None;
+        }
+        PresenceMode::Connected => {
+            drop(own_rx);
+            let (t, r) = watch::channel(true);
+            up_rx = r;
+            _up_keep = Some(t);
+        }
+    }
+    let identity = load_or_create_identity(
+        cfg.ts_identity_path.to_str().context("identity path not utf-8")?,
+    )?;
+    let (sup, sup_task) = spawn_supervisor(
+        SupervisorOpts {
+            host: cfg.ts_host.clone(),
+            port: cfg.ts_port,
+            nickname: cfg.ts_nickname.clone(),
+            identity,
+            server_password: cfg.ts_server_password.clone(),
+            channel: cfg.ts_channel.clone(),
+            channel_password: cfg.ts_channel_password.clone(),
+            mode: cfg.presence_mode,
+            resume_on_return: cfg.resume_on_return,
+            idle_grace: Duration::from_secs(cfg.idle_grace_secs),
+        },
+        player.clone(),
+        backend.clone(),
+        prx,
+        own_tx,
+    );
+
+    // --- gate watcher: presence forwarding + snapshot assertions ---
+    let mut state_rx = player.subscribe();
+    let started = std::time::Instant::now();
+    // SIGTERM (pkill default) also ends the run through the clean path.
+    let term = Arc::new(AtomicBool::new(false));
+    {
+        let t = Arc::clone(&term);
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut s) = signal(SignalKind::terminate()) {
+                while s.recv().await.is_some() {
+                    t.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let mut prev_conn = ts6_music_bot::player::ConnStatus::Disconnected;
+    let mut prev_state = PlayState::Stopped;
+    let mut ever_connected = false;
+    let mut played = false;
+    let mut ticks = 0u32;
+
+    loop {
+        if started.elapsed() >= Duration::from_secs(lifespan) || term.load(Ordering::Relaxed) {
+            break;
+        }
+        tokio::select! {
+            u = up_rx.changed() => match u {
+                Ok(()) => {
+                    let want = *up_rx.borrow_and_update();
+                    say!("GATE-presence want_up={want} t={:?}", started.elapsed());
+                    sup.set_want_up(want);
+                }
+                Err(_) => break,
+            },
+            c = state_rx.changed() => {
+                if c.is_err() { break }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        ticks += 1;
+        let s = player.snapshot();
+        if ticks % 10 == 0
+            && s.connection == ts6_music_bot::player::ConnStatus::Connected
+            && s.state != PlayState::Stopped
+        {
+            say!(
+                "GATE-alive state={:?} pos={:?} q={} t={:?}",
+                s.state, s.position, s.queue.len(), started.elapsed()
+            );
+        }
+        if s.connection != prev_conn {
+            link_up.store(s.connection == ts6_music_bot::player::ConnStatus::Connected, Ordering::Relaxed);
+            say!("GATE-conn {prev_conn:?} -> {:?} t={:?}", s.connection, started.elapsed());
+            if s.connection == ts6_music_bot::player::ConnStatus::Connected {
+                ever_connected = true;
+                if !played {
+                    player.send(Command::Play { tracks: tracks.clone(), start: 0 })?;
+                    played = true;
+                    say!("GATE-play-sent t={:?}", started.elapsed());
+                }
+            } else if prev_conn == ts6_music_bot::player::ConnStatus::Connected {
+                say!(
+                    "GATE-queue-intact len={} current={:?}",
+                    s.queue.len(),
+                    s.current.as_ref().map(|e| e.track.title.clone())
+                );
+            }
+            prev_conn = s.connection;
+        }
+        // Connected-mode pause/resume observation: edge-triggered so every
+        // pause/resume cycle in a run gets logged, not just the first.
+        if ever_connected && s.connection == ts6_music_bot::player::ConnStatus::Connected {
+            if s.state == PlayState::Paused && prev_state != PlayState::Paused {
+                say!("GATE-autopaused pos={:?} t={:?}", s.position, started.elapsed());
+            }
+            if prev_state == PlayState::Paused && s.state == PlayState::Playing {
+                say!("GATE-resumed pos={:?} t={:?}", s.position, started.elapsed());
+            }
+        }
+        prev_state = s.state;
+    }
+
+    // --- clean shutdown ---
+    say!("GATE-shutdown-requested t={:?}", started.elapsed());
+    sup.shutdown();
+    let stopped =
+        tokio::time::timeout(Duration::from_secs(10), sup_task).await.map(|r| r.is_ok());
+    say!("GATE-supervisor-task-done ok={stopped:?}");
+    drop(player);
+    let stats = threads.shutdown();
+    say!(
+        "GATE-clean-shutdown packets_sent={} underrun_frames={}",
+        stats.sent, stats.underrun_frames
+    );
+    Ok(())
+}
