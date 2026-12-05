@@ -17,6 +17,9 @@ pub struct Args {
     pub freq: f32,
     /// Skip the tone-frequency assertion (for music, not test tones).
     pub no_tone: bool,
+    /// Tolerate this many inter-packet gaps over the continuity threshold
+    /// (scripted pauses / prefetch stalls in the player gate).
+    pub max_big_gaps: usize,
     /// Free-text track search (play example).
     pub query: Option<String>,
 }
@@ -35,6 +38,7 @@ impl Args {
             seconds: 10,
             freq: 440.0,
             no_tone: false,
+            max_big_gaps: 0,
             query: None,
         };
         while let Some(k) = argv.next() {
@@ -50,6 +54,7 @@ impl Args {
                 "--freq" => out.freq = v()?.parse()?,
                 "--query" => out.query = Some(v()?),
                 "--no-tone" => out.no_tone = true,
+                "--max-big-gaps" => out.max_big_gaps = v()?.parse()?,
                 other => anyhow::bail!("unknown option {other}"),
             }
         }

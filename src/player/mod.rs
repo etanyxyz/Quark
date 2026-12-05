@@ -1,0 +1,855 @@
+//! Player actor (PLAN.md Phase 4).
+//!
+//! One task owns all playback state. It takes [`Command`]s over an mpsc
+//! channel, publishes [`Snapshot`]s on a watch channel, schedules jobs on the
+//! [`AudioBackend`] and prefetches upcoming tracks through a pluggable
+//! [`Fetcher`] so the actor logic is testable without a Jellyfin server.
+
+pub mod backend;
+pub mod queue;
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::sync::{mpsc, watch};
+
+use crate::audio::source::EncodedFile;
+use crate::jellyfin::models::Track;
+
+pub use backend::{AudioBackend, BackendThreads, PlayJob, Progress};
+pub use queue::{EnqueueMode, EntryId, PlayQueue, QueueEntry, RepeatMode};
+
+/// Fetch this many seconds before the track ends (PLAN prefetch rule).
+const PREFETCH_SECS: f64 = 30.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayState {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// Filled in by the Phase 5 connection supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+/// Filled in by the Phase 5 presence manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Presence {
+    #[default]
+    Unknown,
+    Empty,
+    Occupied,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub state: PlayState,
+    pub current: Option<QueueEntry>,
+    pub position: Duration,
+    /// Queue in playback order, including the current track.
+    pub queue: Vec<QueueEntry>,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub volume: u32,
+    pub connection: ConnStatus,
+    pub presence: Presence,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            state: PlayState::Stopped,
+            current: None,
+            position: Duration::ZERO,
+            queue: Vec::new(),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume: 60,
+            connection: ConnStatus::Disconnected,
+            presence: Presence::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Replace the queue and start at index `start`.
+    Play { tracks: Vec<Track>, start: usize },
+    Pause,
+    Resume,
+    TogglePause,
+    /// Silence now; keeps the queue and modes.
+    Stop,
+    Next,
+    Prev,
+    Seek { secs: f64 },
+    Volume { percent: u32 },
+    Shuffle { on: bool },
+    Repeat { mode: RepeatMode },
+    Enqueue { tracks: Vec<Track>, mode: EnqueueMode },
+    Remove { id: EntryId },
+    Move { id: EntryId, to: usize },
+    Jump { pos: usize },
+    /// Drop the whole queue and stop.
+    Clear,
+    /// Phase 5 integration points.
+    SetConnection(ConnStatus),
+    SetPresence(Presence),
+}
+
+/// Track-bytes provider: Jellyfin in production, canned in tests.
+pub trait Fetcher: Send + Sync {
+    fn fetch(
+        &self,
+        track: Track,
+    ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>>;
+}
+
+#[derive(Clone)]
+pub struct PlayerHandle {
+    tx: mpsc::UnboundedSender<ActorMsg>,
+    state: watch::Receiver<Snapshot>,
+}
+
+impl PlayerHandle {
+    pub fn send(&self, cmd: Command) -> Result<()> {
+        self.tx
+            .send(ActorMsg::Cmd(cmd))
+            .map_err(|_| anyhow::anyhow!("player actor gone"))
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Snapshot> {
+        self.state.clone()
+    }
+}
+
+enum ActorMsg {
+    Cmd(Command),
+    Fetched {
+        id: EntryId,
+        result: Result<EncodedFile>,
+    },
+    /// Prefetch fired but nothing could be played (all broken).
+    AdvanceAfterFailure(EntryId),
+}
+
+pub struct Player;
+
+impl Player {
+    pub fn spawn(
+        fetcher: Arc<dyn Fetcher>,
+        backend: AudioBackend,
+        volume: u32,
+    ) -> (PlayerHandle, tokio::task::JoinHandle<()>) {
+        Self::spawn_with(fetcher, backend, volume, Duration::from_millis(200))
+    }
+
+    fn spawn_with(
+        fetcher: Arc<dyn Fetcher>,
+        backend: AudioBackend,
+        volume: u32,
+        poll: Duration,
+    ) -> (PlayerHandle, tokio::task::JoinHandle<()>) {
+        let (ct, cr) = mpsc::unbounded_channel::<ActorMsg>();
+        let (st, sr) = watch::channel(Snapshot {
+            volume,
+            ..Default::default()
+        });
+        let mut actor = Actor {
+            queue: PlayQueue::new(0x9E37_79B9_7F4A_7C15),
+            backend,
+            fetcher,
+            tx: ct.clone(),
+            prefetched: HashMap::new(),
+            fetching: HashSet::new(),
+            chained: HashSet::new(),
+            current_file: None,
+            pending_play: None,
+            state: PlayState::Stopped,
+            out: st,
+            rx: cr,
+        };
+        let handle = PlayerHandle { tx: ct, state: sr };
+        let task = tokio::spawn(async move { actor.run(poll).await });
+        (handle, task)
+    }
+}
+
+struct Actor {
+    queue: PlayQueue,
+    backend: AudioBackend,
+    fetcher: Arc<dyn Fetcher>,
+    tx: mpsc::UnboundedSender<ActorMsg>,
+    prefetched: HashMap<EntryId, Arc<EncodedFile>>,
+    fetching: HashSet<EntryId>,
+    /// Sent to the backend but not yet audible.
+    chained: HashSet<EntryId>,
+    /// File behind the audible track (seek/restart without refetch).
+    current_file: Option<(EntryId, Arc<EncodedFile>)>,
+    /// (entry, seek) waiting for its fetch to land.
+    pending_play: Option<(EntryId, f64)>,
+    state: PlayState,
+    out: watch::Sender<Snapshot>,
+    rx: mpsc::UnboundedReceiver<ActorMsg>,
+}
+
+impl Actor {
+    async fn run(&mut self, poll: Duration) {
+        let mut tick = tokio::time::interval(poll);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                m = self.rx.recv() => match m {
+                    Some(ActorMsg::Cmd(c)) => self.on_command(c).await,
+                    Some(ActorMsg::Fetched { id, result }) => self.on_fetched(id, result),
+                    Some(ActorMsg::AdvanceAfterFailure(id)) => self.on_advance_after_failure(id),
+                    None => break, // every handle dropped
+                },
+                _ = tick.tick() => self.on_tick(),
+            }
+        }
+        self.backend.flush();
+    }
+
+    // ---- commands ----
+
+    async fn on_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Play { tracks, start } => {
+                self.queue.clear();
+                self.prefetched.clear();
+                self.chained.clear();
+                self.queue.push_end(tracks);
+                self.state = PlayState::Playing;
+                self.backend.set_paused(false);
+                let pos = start.min(self.queue.len().saturating_sub(1));
+                if let Some(id) = self.queue.jump(pos) {
+                    self.start_entry(id, 0.0);
+                }
+            }
+            Command::Pause => {
+                if self.state == PlayState::Playing {
+                    self.state = PlayState::Paused;
+                    self.backend.set_paused(true);
+                }
+            }
+            Command::Resume => {
+                if self.state == PlayState::Paused {
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
+                }
+            }
+            Command::TogglePause => {
+                if self.state == PlayState::Paused {
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
+                } else if self.state == PlayState::Playing {
+                    self.state = PlayState::Paused;
+                    self.backend.set_paused(true);
+                }
+            }
+            Command::Stop => self.stop_now(),
+            Command::Next => {
+                match self.queue.advance_manual() {
+                    Some(id) => {
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                        self.start_entry(id, 0.0);
+                    }
+                    None => self.stop_now(),
+                }
+            }
+            Command::Prev => {
+                // Like most players: restart the current track when we are
+                // well into it, otherwise step back.
+                let pos = self.backend.progress().position;
+                let id = if pos > Duration::from_secs(3) {
+                    self.queue.current().map(|e| e.id)
+                } else {
+                    self.queue.back()
+                };
+                if let Some(id) = id {
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
+                    self.start_entry(id, 0.0);
+                }
+            }
+            Command::Seek { secs } => {
+                if let (Some(cur), Some((fid, file))) =
+                    (self.queue.current().map(|e| e.id), self.current_file.clone())
+                {
+                    if fid == cur {
+                        let dur = self
+                            .queue
+                            .current()
+                            .map_or(0.0, |e| e.track.duration.as_secs_f64());
+                        let clamped = secs.clamp(0.0, dur);
+                        self.replace_with(cur, &file, clamped);
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                    }
+                }
+            }
+            Command::Volume { percent } => self.backend.set_volume(percent.min(100)),
+            Command::Shuffle { on } => self.queue.set_shuffle(on),
+            Command::Repeat { mode } => self.queue.set_repeat(mode),
+            Command::Enqueue { tracks, mode } => {
+                let ids = match mode {
+                    EnqueueMode::End => self.queue.push_end(tracks),
+                    EnqueueMode::Next => self.queue.insert_next(tracks),
+                    EnqueueMode::Now => tracks
+                        .into_iter()
+                        .next()
+                        .map(|t| vec![self.queue.play_now(t)])
+                        .unwrap_or_default(),
+                };
+                if ids.is_empty() {
+                    return;
+                }
+                // Enqueueing while nothing is audible starts playback.
+                let idle = self.state == PlayState::Stopped;
+                match mode {
+                    EnqueueMode::Now => {
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                        self.start_entry(ids[0], 0.0);
+                    }
+                    _ if idle => {
+                        let first = self.queue.current().map_or(ids[0], |e| e.id);
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                        self.start_entry(first, 0.0);
+                    }
+                    _ => {}
+                }
+            }
+            Command::Remove { id } => {
+                self.backend.drop_job(id);
+                self.prefetched.remove(&id);
+                self.chained.remove(&id);
+                let is_current = self.queue.current().map_or(false, |e| e.id == id);
+                let (was_current, next) = self.queue.remove(id);
+                if is_current && was_current {
+                    match next {
+                        Some(nid) => {
+                            self.state = PlayState::Playing;
+                            self.start_entry(nid, 0.0);
+                        }
+                        None => self.stop_now(),
+                    }
+                }
+            }
+            Command::Move { id, to } => {
+                self.queue.reposition(id, to);
+            }
+            Command::Jump { pos } => {
+                if let Some(id) = self.queue.jump(pos) {
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
+                    self.start_entry(id, 0.0);
+                }
+            }
+            Command::Clear => {
+                self.queue.clear();
+                self.prefetched.clear();
+                self.stop_now();
+            }
+            Command::SetConnection(c) => self.out.send_modify(|s| s.connection = c),
+            Command::SetPresence(p) => self.out.send_modify(|s| s.presence = p),
+        }
+        self.publish();
+    }
+
+    fn stop_now(&mut self) {
+        self.state = PlayState::Stopped;
+        self.backend.flush();
+        self.chained.clear();
+        self.pending_play = None;
+        self.current_file = None;
+    }
+
+    /// Play queue entry `id`: from cache when possible, else fetch first.
+    fn start_entry(&mut self, id: EntryId, seek: f64) {
+        self.chained.remove(&id);
+        self.pending_play = Some((id, seek));
+        if let Some(file) = self.prefetched.get(&id).cloned() {
+            self.replace_with(id, &file, seek);
+        } else {
+            self.start_fetch(id);
+        }
+    }
+
+    fn replace_with(&mut self, id: EntryId, file: &Arc<EncodedFile>, seek: f64) {
+        let dur = self.entry_duration(id);
+        self.backend.play(PlayJob {
+            entry_id: id,
+            file: (**file).clone(),
+            start_secs: seek,
+            duration_secs: dur,
+        });
+        self.current_file = Some((id, Arc::clone(file)));
+        self.pending_play = None;
+    }
+
+    fn start_fetch(&mut self, id: EntryId) {
+        if self.fetching.contains(&id) {
+            return;
+        }
+        let Some(entry) = self.find_entry(id) else {
+            return;
+        };
+        self.fetching.insert(id);
+        let fetcher = Arc::clone(&self.fetcher);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = fetcher.fetch(entry.track).await;
+            let _ = tx.send(ActorMsg::Fetched { id, result });
+        });
+    }
+
+    fn on_fetched(&mut self, id: EntryId, result: Result<EncodedFile>) {
+        self.fetching.remove(&id);
+        match result {
+            Ok(file) => {
+                let file = Arc::new(file);
+                self.prefetched.insert(id, Arc::clone(&file));
+                if self.pending_play.map_or(false, |(p, _)| p == id)
+                    && self.queue.current().map_or(false, |e| e.id == id)
+                {
+                    let seek = self.pending_play.map_or(0.0, |(_, s)| s);
+                    self.replace_with(id, &file, seek);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("fetch for queue entry {id} failed: {e}");
+                self.prefetched.remove(&id);
+                if self.pending_play.map_or(false, |(p, _)| p == id) {
+                    self.pending_play = None;
+                    self.current_file = None;
+                    let _ = self.tx.send(ActorMsg::AdvanceAfterFailure(id));
+                }
+            }
+        }
+        self.publish();
+    }
+
+    fn on_advance_after_failure(&mut self, failed: EntryId) {
+        if self.queue.current().map_or(false, |e| e.id == failed) {
+            match self.queue.advance_manual() {
+                Some(id) => {
+                    self.state = PlayState::Playing;
+                    self.start_entry(id, 0.0);
+                }
+                None => self.state = PlayState::Stopped,
+            }
+        }
+        self.publish();
+    }
+
+    // ---- background polling ----
+
+    fn on_tick(&mut self) {
+        if self.state == PlayState::Stopped {
+            return;
+        }
+        let p = self.backend.progress();
+
+        // Follow the backend across a gapless hand-off: only to entries we
+        // chained (an explicit Replace keeps the cursor authoritative).
+        if let Some(audible) = p.entry_id {
+            if self.chained.contains(&audible)
+                && self.queue.current().map_or(true, |e| e.id != audible)
+                && self.queue.jump_to_id(audible)
+            {
+                self.chained.remove(&audible);
+            }
+        }
+
+        // Prefetch + chain the upcoming entry. Chained audio starts exactly
+        // when the running decode retires — the gapless hand-off point.
+        if let Some(next_id) = self.upcoming() {
+            if !self.prefetched.contains_key(&next_id) {
+                if self.remaining_secs(&p) < PREFETCH_SECS {
+                    self.start_fetch(next_id);
+                }
+            } else if !self.chained.contains(&next_id) {
+                if let Some(file) = self.prefetched.get(&next_id).cloned() {
+                    self.backend.chain(PlayJob {
+                        entry_id: next_id,
+                        file: (*file).clone(),
+                        start_secs: 0.0,
+                        duration_secs: self.entry_duration(next_id),
+                    });
+                    self.chained.insert(next_id);
+                }
+            }
+        }
+
+        // Ran dry: only meaningful when no switch is already in flight and
+        // nothing is chained (otherwise `finished` would be false).
+        if p.finished && self.pending_play.is_none() && self.chained.is_empty() {
+            match self.queue.advance_on_finish() {
+                Some(id) => {
+                    self.state = PlayState::Playing;
+                    self.start_entry(id, 0.0);
+                }
+                None => {
+                    self.state = PlayState::Stopped;
+                    self.backend.flush();
+                }
+            }
+        }
+
+        self.publish();
+    }
+
+    fn upcoming(&self) -> Option<EntryId> {
+        if self.pending_play.is_some() {
+            return None; // a track switch is already in flight
+        }
+        // Repeat::One restarts via the run-out path (cached file), no chain.
+        match self.queue.repeat() {
+            RepeatMode::One => None,
+            _ => self.queue.peek_next(),
+        }
+    }
+
+    fn remaining_secs(&self, p: &Progress) -> f64 {
+        let dur = self
+            .queue
+            .current()
+            .map_or(0.0, |e| e.track.duration.as_secs_f64());
+        (dur - p.position.as_secs_f64()).max(0.0)
+    }
+
+    fn entry_duration(&self, id: EntryId) -> f64 {
+        self.find_entry(id)
+            .map_or(0.0, |e| e.track.duration.as_secs_f64())
+    }
+
+    fn find_entry(&self, id: EntryId) -> Option<QueueEntry> {
+        self.queue.ordered().into_iter().find(|e| e.id == id)
+    }
+
+    /// Publish when anything observable changed, or the position moved > 0.25 s.
+    fn publish(&mut self) {
+        let p = self.backend.progress();
+        let cur = self.out.borrow();
+        let structural = cur.state != self.state
+            || cur.current.as_ref().map(|e| e.id) != self.queue.current().map(|e| e.id)
+            || cur.shuffle != self.queue.shuffle()
+            || cur.repeat != self.queue.repeat()
+            || cur.volume != self.backend.volume()
+            || cur.queue.len() != self.queue.len()
+            || cur.queue
+                .iter()
+                .map(|e| e.id)
+                .ne(self.queue.ordered().iter().map(|e| e.id));
+        let pos_moved = {
+            let diff = p.position.max(cur.position) - p.position.min(cur.position);
+            diff >= Duration::from_millis(250) || structural
+        };
+        if !pos_moved {
+            return;
+        }
+        let snap = Snapshot {
+            state: self.state,
+            current: self.queue.current().cloned(),
+            position: p.position,
+            queue: self.queue.ordered(),
+            shuffle: self.queue.shuffle(),
+            repeat: self.queue.repeat(),
+            volume: self.backend.volume(),
+            connection: cur.connection,
+            presence: cur.presence,
+        };
+        drop(cur);
+        let _ = self.out.send(snap);
+    }
+}
+
+/// Production [`Fetcher`]: Jellyfin bytes via the Phase 3 source pipeline.
+pub struct JellyfinFetcher {
+    pub jf: crate::jellyfin::Jellyfin,
+}
+
+impl Fetcher for JellyfinFetcher {
+    fn fetch(
+        &self,
+        track: Track,
+    ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>> {
+        Box::pin(async move { crate::audio::source::fetch(&self.jf, &track).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use crate::player::backend::tone_wav_file;
+
+    struct TestFetcher;
+    impl Fetcher for TestFetcher {
+        fn fetch(
+            &self,
+            track: Track,
+        ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>> {
+            let secs = track.duration.as_secs_f64();
+            Box::pin(async move { Ok(tone_wav_file(secs)) })
+        }
+    }
+
+    fn ttrack(n: u32, secs: f64) -> Track {
+        Track {
+            id: format!("t{n}"),
+            title: format!("T{n}"),
+            artists: vec!["A".into()],
+            album: None,
+            duration: Duration::from_secs_f64(secs),
+            cover_item_id: None,
+            normalization_gain: None,
+            container: Some("wav".into()),
+            codec: None,
+            size_bytes: None,
+        }
+    }
+
+    struct Ctx {
+        h: PlayerHandle,
+        _b: AudioBackend,
+        t: BackendThreads,
+    }
+
+    fn ctx() -> Ctx {
+        let (b, t) = AudioBackend::spawn(0, 100, |_| true).unwrap();
+        let (h, _task) =
+            Player::spawn_with(Arc::new(TestFetcher), b.clone(), 100, Duration::from_millis(50));
+        Ctx { h, _b: b, t }
+    }
+
+    async fn wait_for<F: Fn(&Snapshot) -> bool>(h: &PlayerHandle, ms: u64, f: F) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let s = h.snapshot();
+            if f(&s) || Instant::now() >= deadline {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_track_queue_runs_to_stop_gaplessly() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 0.25), ttrack(2, 0.25)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 2000, |s| {
+            s.state == PlayState::Playing && s.current.as_ref().map(|e| e.id) == Some(1)
+        })
+        .await;
+        let s = wait_for(&c.h, 3000, |s| {
+            s.state == PlayState::Stopped && !s.queue.is_empty()
+        })
+        .await;
+        assert_eq!(s.state, PlayState::Stopped);
+        assert_eq!(s.queue.len(), 2);
+        assert_eq!(s.current.map(|e| e.id), Some(2));
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_freezes_position_resume_continues() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 2.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 1000, |s| {
+            s.state == PlayState::Playing && s.position > Duration::from_millis(150)
+        })
+        .await;
+        c.h.send(Command::Pause).unwrap();
+        let s1 = wait_for(&c.h, 300, |s| s.state == PlayState::Paused).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let s2 = c.h.snapshot();
+        assert!(
+            (s2.position - s1.position) < Duration::from_millis(120),
+            "position moved while paused: {:?} -> {:?}",
+            s1.position,
+            s2.position
+        );
+        c.h.send(Command::Resume).unwrap();
+        let s3 = wait_for(&c.h, 1000, |s| s.position > s1.position + Duration::from_millis(150))
+            .await;
+        assert_eq!(s3.state, PlayState::Playing);
+        c.h.send(Command::Stop).unwrap();
+        let s4 = wait_for(&c.h, 500, |s| s.state == PlayState::Stopped).await;
+        assert_eq!(s4.queue.len(), 1);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn next_prev_navigation() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 5.0), ttrack(2, 5.0), ttrack(3, 5.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(1)).await;
+        c.h.send(Command::Next).unwrap();
+        let s = wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(2)).await;
+        assert_eq!(s.state, PlayState::Playing);
+        c.h.send(Command::Next).unwrap();
+        wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(3)).await;
+        // Within 3 s of track 3 -> back() steps to 2 (history).
+        c.h.send(Command::Prev).unwrap();
+        let s = wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(2)).await;
+        assert!(s.position < Duration::from_millis(400), "prev restarts: {:?}", s.position);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enqueue_modes_and_jump() {
+        let c = ctx();
+        // Enqueue into a stopped player starts playback.
+        c.h.send(Command::Enqueue {
+            tracks: vec![ttrack(1, 3.0)],
+            mode: EnqueueMode::End,
+        })
+        .unwrap();
+        let s = wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(1)).await;
+        assert_eq!(s.state, PlayState::Playing);
+        c.h.send(Command::Enqueue {
+            tracks: vec![ttrack(2, 3.0), ttrack(3, 3.0)],
+            mode: EnqueueMode::Next,
+        })
+        .unwrap();
+        let s = wait_for(&c.h, 800, |s| s.queue.len() == 3).await;
+        assert_eq!(
+            s.queue.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        c.h.send(Command::Enqueue {
+            tracks: vec![ttrack(9, 3.0)],
+            mode: EnqueueMode::Now,
+        })
+        .unwrap();
+        let s = wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(4)).await;
+        assert_eq!(
+            s.queue.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![4, 1, 2, 3]
+        );
+        c.h.send(Command::Jump { pos: 2 }).unwrap();
+        let s = wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(2)).await;
+        assert_eq!(s.state, PlayState::Playing);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_current_and_last() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 5.0), ttrack(2, 5.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 600, |s| s.current.as_ref().map(|e| e.id) == Some(1)).await;
+        // Remove a queued (not current) entry.
+        c.h.send(Command::Remove { id: 2 }).unwrap();
+        let s = wait_for(&c.h, 400, |s| s.queue.len() == 1).await;
+        assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
+        // Remove current: queue exhausted -> stopped.
+        c.h.send(Command::Remove { id: 1 }).unwrap();
+        let s = wait_for(&c.h, 800, |s| s.state == PlayState::Stopped).await;
+        assert!(s.queue.is_empty());
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeat_one_keeps_first_track() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 0.25), ttrack(2, 0.25)],
+            start: 0,
+        })
+        .unwrap();
+        c.h.send(Command::Repeat {
+            mode: RepeatMode::One,
+        })
+        .unwrap();
+        // After >3 track lengths the current is *still* entry 1.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let s = c.h.snapshot();
+        assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
+        assert_eq!(s.state, PlayState::Playing);
+        assert_eq!(s.repeat, RepeatMode::One);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeat_all_wraps() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 0.25), ttrack(2, 0.25)],
+            start: 0,
+        })
+        .unwrap();
+        c.h.send(Command::Repeat {
+            mode: RepeatMode::All,
+        })
+        .unwrap();
+        // ~2.5 track lengths later: wrapped past the end at least once.
+        let s = wait_for(&c.h, 2500, |s| {
+            s.current.as_ref().map(|e| e.id) == Some(1) && s.position < Duration::from_millis(200)
+        })
+        .await;
+        assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
+        assert_eq!(s.state, PlayState::Playing);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shuffle_and_volume_and_clear() {
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: (1..=6).map(|i| ttrack(i, 5.0)).collect(),
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 600, |s| s.current.is_some()).await;
+        c.h.send(Command::Shuffle { on: true }).unwrap();
+        let s = wait_for(&c.h, 500, |s| s.shuffle).await;
+        assert!(s.shuffle);
+        let mut sorted: Vec<_> = s.queue.iter().map(|e| e.id).collect();
+        sorted.sort();
+        assert_eq!(sorted, (1..=6).collect::<Vec<_>>());
+        assert_eq!(s.current.as_ref().map(|e| e.id), Some(1)); // still audible
+        c.h.send(Command::Volume { percent: 42 }).unwrap();
+        let s = wait_for(&c.h, 500, |s| s.volume == 42).await;
+        assert_eq!(s.volume, 42);
+        c.h.send(Command::Clear).unwrap();
+        let s = wait_for(&c.h, 500, |s| s.state == PlayState::Stopped && s.queue.is_empty()).await;
+        assert_eq!(s.state, PlayState::Stopped);
+        c.t.shutdown();
+    }
+}

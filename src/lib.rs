@@ -4,3 +4,4 @@
 pub mod config;
 pub mod audio;
 pub mod jellyfin;
+pub mod player;

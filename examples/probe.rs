@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
     let mut events = con.events();
     let mut mono: Vec<f32> = Vec::with_capacity(args.seconds as usize * SAMPLE_RATE as usize / 2);
     let mut packet_times: VecDeque<Instant> = VecDeque::new();
+    let mut pkt_rms: Vec<f32> = Vec::new();
     let mut pcm = [0f32; FRAME_SAMPLES * CHANNELS];
 
     while Instant::now() < deadline {
@@ -86,6 +87,11 @@ async fn main() -> Result<()> {
                 if n > 0 {
                     let t = Instant::now();
                     packet_times.push_back(t);
+                    let pr = {
+                        let s: f32 = pcm[..n * CHANNELS].iter().map(|x| x * x).sum();
+                        (s / n as f32).sqrt()
+                    };
+                    pkt_rms.push(pr);
                     for frame in pcm[..n * CHANNELS].chunks(CHANNELS) {
                         mono.push((frame[0] + frame[1]) * 0.5);
                     }
@@ -115,23 +121,36 @@ async fn main() -> Result<()> {
         .unwrap();
     let ref_mag = goertzel(&mono, 50.0); // mains-ish control
 
+    // Continuity, judged between received packets only (the connect-to-first-
+    // packet pre-roll is not in `packet_times`). Gaps larger than the threshold
+    // are counted separately: a scripted pause or prefetch stall silences the
+    // sender, which `--max-big-gaps` tolerates explicitly.
+    let max_gap_allowed = if args.no_tone { 45.0 } else { 60.0 };
+    let times: Vec<std::time::Instant> = packet_times.iter().copied().collect();
     let mut max_gap_ms = 0f64;
+    let mut big_gaps = 0usize;
     let mut sum_gap_ms = 0f64;
-    let mut gaps = 0usize;
-    for w in packet_times.iter().zip(packet_times.iter().skip(1)) {
-        let g = (*w.1 - *w.0).as_secs_f64() * 1000.0;
-        max_gap_ms = max_gap_ms.max(g);
-        sum_gap_ms += g;
-        gaps += 1;
+    let mut small = 0usize;
+    let mut worst_gap_ms = 0f64;
+    for w in times.windows(2) {
+        let g = w[1].duration_since(w[0]).as_secs_f64() * 1000.0;
+        worst_gap_ms = worst_gap_ms.max(g);
+        if g > max_gap_allowed {
+            big_gaps += 1;
+        } else {
+            sum_gap_ms += g;
+            small += 1;
+            max_gap_ms = max_gap_ms.max(g);
+        }
     }
-    let avg_gap_ms = if gaps > 0 {
-        sum_gap_ms / gaps as f32 as f64
+    let avg_gap_ms = if small > 0 {
+        sum_gap_ms / small as f64
     } else {
         0.0
     };
 
     println!(
-        "packets={} samples={} peak={peak:.4} rms={rms:.4} tone={best_freq:.0}Hz mag={best_mag:.4} (ref50Hz={ref_mag:.4}) gap avg={avg_gap_ms:.1}ms max={max_gap_ms:.1}ms",
+        "packets={} samples={} peak={peak:.4} rms={rms:.4} tone={best_freq:.0}Hz mag={best_mag:.4} (ref50Hz={ref_mag:.4}) gap avg={avg_gap_ms:.1}ms max={max_gap_ms:.1}ms big_gaps={big_gaps} worst={worst_gap_ms:.1}ms",
         packet_times.len(),
         mono.len()
     );
@@ -151,12 +170,27 @@ async fn main() -> Result<()> {
         );
         ok = false;
     }
-    if args.no_tone && rms < 0.004 {
-        println!("PROBE FAIL: music too quiet (rms {rms:.4})");
-        ok = false;
+    // Frame-level activity: window RMS is diluted by scripted pauses and
+    // pre-roll silence, so judge loud packets instead.
+    let active: Vec<f32> = pkt_rms.iter().copied().filter(|r| *r > 0.008).collect();
+    let active_median = {
+        let mut v = active.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.get(v.len() / 2).copied().unwrap_or(0.0f32)
+    };
+    if args.no_tone {
+        println!("active={} pkts, median {active_median:.4}", active.len());
+        let need_active = args.seconds as usize * 10; // >=25% of the window
+        if active.len() < need_active {
+            println!("PROBE FAIL: only {} active packets (< {need_active})", active.len());
+            ok = false;
+        } else if active_median < 0.02 {
+            println!("PROBE FAIL: music too quiet ({active_median:.4})");
+            ok = false;
+        }
     }
     let expected_pkts = args.seconds * 40 * 8 / 10; // 50 pkt/s minus 20% slack
-    if (packet_times.len() as u64) < expected_pkts {
+    if !args.no_tone && (packet_times.len() as u64) < expected_pkts {
         println!(
             "PROBE FAIL: only {} packets in {}s (< {expected_pkts})",
             packet_times.len(),
@@ -164,9 +198,11 @@ async fn main() -> Result<()> {
         );
         ok = false;
     }
-    let max_gap_allowed = if args.no_tone { 45.0 } else { 60.0 };
-    if max_gap_ms > max_gap_allowed && packet_times.len() > 10 {
-        println!("PROBE FAIL: max inter-packet gap {max_gap_ms:.1}ms > {max_gap_allowed:.0}ms");
+    if big_gaps > args.max_big_gaps && packet_times.len() > 10 {
+        println!(
+            "PROBE FAIL: {big_gaps} gaps > {max_gap_allowed:.0}ms (worst {worst_gap_ms:.1}ms), allowed {}",
+            args.max_big_gaps
+        );
         ok = false;
     }
     if ok {

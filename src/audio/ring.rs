@@ -14,6 +14,9 @@ pub struct PcmRing {
     tail: AtomicUsize,
     /// Next sample to be read (consumer).
     head: AtomicUsize,
+    /// Stereo frames handed out by `pop`/`drain` since the last `reset_counters`
+    /// (used by the player to derive playback position without extra locks).
+    delivered: AtomicUsize,
 }
 
 unsafe impl Send for PcmRing {}
@@ -28,6 +31,7 @@ impl PcmRing {
             mask: cap - 1,
             tail: AtomicUsize::new(0),
             head: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
         }
     }
 
@@ -98,18 +102,32 @@ impl PcmRing {
             dst[first..n].copy_from_slice(&buf[..n - first]);
         }
         self.head.store(head.wrapping_add(n), Ordering::Release);
+        self.delivered.fetch_add(n / 2, Ordering::Relaxed);
         n
     }
 
     /// Consumer-side drop of everything currently queued (seek / stop).
     /// Samples the producer pushes after this may be lost; that is fine for
     /// seek semantics (the producer restarts anyway, gated by `stop`).
+    /// `delivered` is *not* reset — position accounting is the caller's job
+    /// (the pacer pops concurrently, so an implicit reset would race).
     pub fn drain(&self) -> usize {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head) & self.mask;
         self.head.store(tail, Ordering::Release);
         avail
+    }
+
+    /// Reset the delivered counter (call only while no consumer is active).
+    pub fn reset_delivered(&self) {
+        self.delivered.store(0, Ordering::Relaxed);
+    }
+
+    /// Stereo frames popped since the last drain (playback-position basis).
+    #[inline]
+    pub fn delivered_frames(&self) -> usize {
+        self.delivered.load(Ordering::Relaxed)
     }
 }
 
