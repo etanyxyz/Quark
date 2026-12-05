@@ -53,13 +53,16 @@ async fn main() -> Result<()> {
     // presence + supervisor
     let (own_tx, own_rx) = watch::channel::<Option<u64>>(None);
     let mut up_rx;
+    let mut chat_wq: Option<Arc<WebQuery>> = None;
     let _up_keep;
     match cfg.presence_mode {
         PresenceMode::Query => {
             let url = cfg.ts_query_url.clone().expect("TS_QUERY_URL");
             let key = cfg.ts_query_api_key.clone().expect("TS_QUERY_API_KEY");
+            let wq = Arc::new(WebQuery::new(&url, &key).with_bot_nick(&cfg.ts_nickname));
+            chat_wq = Some(Arc::clone(&wq));
             up_rx = spawn_presence(
-                Arc::new(WebQuery::new(&url, &key).with_bot_nick(&cfg.ts_nickname)),
+                wq,
                 Duration::from_secs(cfg.idle_grace_secs),
                 Duration::from_secs(5),
                 own_rx,
@@ -84,6 +87,13 @@ async fn main() -> Result<()> {
     let identity = load_or_create_identity(
         cfg.ts_identity_path.to_str().expect("identity path not utf-8"),
     )?;
+    let (chat_ev_tx, chat_ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (chat_out_tx, chat_out_rx) = tokio::sync::mpsc::unbounded_channel();
+    ts6_music_bot::ts::spawn_chat(
+        ts6_music_bot::ts::ChatCtx::new(player.clone(), Arc::clone(&jf), chat_wq.take()),
+        chat_ev_rx,
+        chat_out_tx,
+    );
     let (sup, sup_task) = spawn_supervisor(
         SupervisorOpts {
             host: cfg.ts_host.clone(),
@@ -101,6 +111,7 @@ async fn main() -> Result<()> {
         backend.clone(),
         prx,
         own_tx,
+        Some(ts6_music_bot::ts::conn_chat_wiring(chat_ev_tx, chat_out_rx)),
     );
 
     // web GUI/API

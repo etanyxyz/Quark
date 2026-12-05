@@ -3008,8 +3008,10 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "tracing-subscriber",
+ "ts-bookkeeping",
  "tsclientlib",
  "tsproto-packets",
+ "tsproto-types",
 ]
 
 [[package]]

@@ -13,11 +13,16 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures::prelude::*;
 use tokio::sync::{mpsc, watch};
-use tsclientlib::{Connection, DisconnectOptions, Identity};
-use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
+use ts_bookkeeping::events::Event;
+use tsclientlib::{Connection, DisconnectOptions, Identity, MessageTarget, StreamItem};
+use tsproto_packets::packets::{
+    AudioData, CodecType, Direction, Flags, OutAudio, OutCommand, PacketType,
+};
+use tsproto_types::ClientId;
 
 use crate::config::{ChannelTarget, PresenceMode};
 use crate::player::{AudioBackend, Command, ConnStatus, PlayerHandle, Presence};
+use crate::ts::chat::{ChatEvent, ChatReply};
 
 /// Backoff sequence bounds (PLAN.md: exponential, cap 60 s).
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -40,6 +45,13 @@ pub struct SupervisorOpts {
     /// Query mode only: seconds without humans before the bot may disconnect
     /// (presence task decides; the supervisor honours `up` flips).
     pub idle_grace: Duration,
+}
+
+/// Chat plumbing handed to the supervisor: inbound commands go in `events`,
+/// outbound replies are read from `replies` and sent on the live connection.
+pub struct ChatWiring {
+    pub events: mpsc::UnboundedSender<ChatEvent>,
+    pub replies: mpsc::UnboundedReceiver<ChatReply>,
 }
 
 /// Handle to steer the supervisor from outside.
@@ -105,6 +117,7 @@ pub fn spawn_supervisor(
     backend: AudioBackend,
     mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     own_dbid_tx: watch::Sender<Option<u64>>,
+    chat: Option<ChatWiring>,
 ) -> (SupervisorHandle, tokio::task::JoinHandle<()>) {
     let handle = SupervisorHandle {
         up: Arc::new(AtomicBool::new(opts.mode == PresenceMode::Connected)),
@@ -113,7 +126,7 @@ pub fn spawn_supervisor(
     };
     let ctl = handle.clone();
     let task = tokio::spawn(async move {
-        run(opts, ctl, player, backend, &mut audio_rx, own_dbid_tx).await;
+        run(opts, ctl, player, backend, &mut audio_rx, own_dbid_tx, chat).await;
     });
     (handle, task)
 }
@@ -145,6 +158,7 @@ async fn run(
     backend: AudioBackend,
     audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     own_dbid_tx: watch::Sender<Option<u64>>,
+    mut chat: Option<ChatWiring>,
 ) {
     let mut backoff = BACKOFF_MIN;
     loop {
@@ -168,7 +182,7 @@ async fn run(
             }
         }
         let _ = player.send(Command::SetConnection(ConnStatus::Connecting));
-        match session(&opts, &ctl, &player, &backend, audio_rx, &own_dbid_tx).await {
+        match session(&opts, &ctl, &player, &backend, audio_rx, &own_dbid_tx, chat.as_mut()).await {
             Ok(end) => match end {
                 SessionEnd::Gone => {
                     tracing::info!("supervisor: player gone, exiting");
@@ -197,6 +211,40 @@ async fn run(
     }
 }
 
+/// Execute one chat reply on the live connection.
+fn send_chat(con: &mut Connection, reply: &ChatReply) -> Result<()> {
+    match reply {
+        ChatReply::Say { to, text } => {
+            crate::ts::chat::send_text(con, text, *to)?;
+        }
+        ChatReply::Summon { client_id, channel } => {
+            // WebQuery-resolved channel wins; bookkeeping is the fallback and
+            // only knows clients that joined after us.
+            let own = con.get_state()?.own_client.0;
+            let cid = match channel {
+                Some(c) => *c,
+                None => {
+                    let st = con.get_state()?;
+                    let Some(invoker) = st.clients.get(&ClientId(*client_id)) else {
+                        anyhow::bail!("summon: invoker {client_id} unknown (no query mode?)");
+                    };
+                    invoker.channel.0
+                }
+            };
+            let mut cmd = OutCommand::new(
+                Direction::C2S,
+                Flags::empty(),
+                PacketType::Command,
+                "clientmove",
+            );
+            cmd.write_arg("clid", &own);
+            cmd.write_arg("cid", &cid);
+            con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+        }
+    }
+    Ok(())
+}
+
 enum SessionEnd {
     /// Presence (or shutdown) took us down on purpose.
     WantedDown,
@@ -223,7 +271,14 @@ async fn session(
     backend: &AudioBackend,
     audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     own_dbid_tx: &watch::Sender<Option<u64>>,
+    chat: Option<&mut ChatWiring>,
 ) -> Result<SessionEnd> {
+    // Split the wiring into disjoint field borrows so the select arms below
+    // can use both the event sink and the reply stream.
+    let (chat_tx, mut chat_rx) = match chat {
+        Some(w) => (Some(&w.events), Some(&mut w.replies)),
+        None => (None, None),
+    };
     let addr = format!("{}:{}", opts.host, opts.port);
     let mut builder = Connection::build(addr.as_str())
         .name(opts.nickname.clone())
@@ -263,6 +318,7 @@ async fn session(
     }
     // Drop anything buffered while the link was down.
     while audio_rx.try_recv().is_ok() {}
+    let own_client = con.get_state().ok().map(|st| st.own_client);
 
     let mut occ = tokio::time::interval(OCCUPANCY_TICK);
     occ.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -277,14 +333,62 @@ async fn session(
         // Same shape as examples/play.rs: the stream future owns the only
         // borrow of `con`; select! drops it before other arms run, which is
         // what makes `con.send_audio` in those arms borrow-check.
-        let events = con
-            .events()
-            .try_for_each(|_item| future::ready(Ok::<(), tsclientlib::Error>(())));
-        tokio::select! {
-            r = events => {
-                tracing::warn!("supervisor: event stream ended: {r:?}");
-                break SessionEnd::Lost;
+        let next_ev = async { con.events().next().await };
+        let chat_on = chat_rx.is_some();
+        let chat_recv = async {
+            match chat_rx.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => None,
             }
+        };
+        tokio::select! {
+            ev = next_ev => match ev {
+                Some(Ok(StreamItem::BookEvents(events))) => {
+                    // Bookkeeping already normalises text messages into
+                    // `Event::Message` with a resolved target.
+                    if let Some(tx) = chat_tx {
+                        for e in events {
+                            if let Event::Message { target, invoker, message } = e {
+                                if Some(invoker.id) == own_client {
+                                    continue; // our own message
+                                }
+                                let private = matches!(target, MessageTarget::Client(_));
+                                let _ = tx.send(ChatEvent {
+                                    invoker_id: invoker.id.0,
+                                    invoker_name: invoker.name,
+                                    private,
+                                    text: message,
+                                });
+                            }
+                        }
+                    }
+                }
+                Some(Ok(StreamItem::MessageEvent(
+                    tsclientlib::InMessage::CommandError(e),
+                ))) => {
+                    tracing::warn!("supervisor: ts command error: {e:?}");
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!("supervisor: event stream ended: {e}");
+                    break SessionEnd::Lost;
+                }
+                None => {
+                    tracing::warn!("supervisor: event stream closed");
+                    break SessionEnd::Lost;
+                }
+            },
+            reply = chat_recv, if chat_on => match reply {
+                Some(r) => {
+                    tracing::debug!("supervisor: chat reply -> {r:?}");
+                    if let Err(e) = send_chat(&mut con, &r) {
+                        tracing::warn!("supervisor: chat send failed: {e:#}");
+                    } else {
+                        tracing::debug!("supervisor: chat reply sent");
+                    }
+                }
+                None => chat_rx = None, // chat task gone
+            },
             pkt = audio_rx.recv() => match pkt {
                 Some(bytes) => {
                     let out = OutAudio::new(&AudioData::C2S {

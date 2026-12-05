@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
     say!("GATE-config {}", cfg.describe());
 
     // --- tracks for the first-connect autostart ---
-    let jf = Jellyfin::connect(&cfg).await?;
+    let jf = Arc::new(Jellyfin::connect(&cfg).await?);
     let albums = jf.albums(0, 1, None).await?;
     let album = albums.first().context("no albums")?;
     let mut tracks = jf.album_tracks(&album.id).await?;
@@ -98,19 +98,22 @@ async fn main() -> Result<()> {
             }
             true
         })?;
-    let fetcher = Arc::new(JellyfinFetcher { jf: Arc::new(jf) });
+    let fetcher = Arc::new(JellyfinFetcher { jf: Arc::clone(&jf) });
     let (player, _ptask): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), vol);
 
     // --- presence + supervisor ---
     let (own_tx, own_rx) = watch::channel::<Option<u64>>(None);
     let mut up_rx;
+    let mut chat_wq: Option<Arc<WebQuery>> = None;
     let _up_keep; // must stay alive or changed() errors immediately
     match cfg.presence_mode {
         PresenceMode::Query => {
             let url = cfg.ts_query_url.clone().context("TS_QUERY_URL required")?;
             let key = cfg.ts_query_api_key.clone().context("TS_QUERY_API_KEY required")?;
+            let wq = Arc::new(WebQuery::new(&url, &key).with_bot_nick(&cfg.ts_nickname));
+            chat_wq = Some(Arc::clone(&wq));
             up_rx = spawn_presence(
-                Arc::new(WebQuery::new(&url, &key).with_bot_nick(&cfg.ts_nickname)),
+                wq,
                 Duration::from_secs(cfg.idle_grace_secs),
                 // ~5 s cadence (PLAN.md); the TS6 beta WebQuery listener
                 // degrades under 1 s polling + connection churn.
@@ -137,6 +140,15 @@ async fn main() -> Result<()> {
     let identity = load_or_create_identity(
         cfg.ts_identity_path.to_str().context("identity path not utf-8")?,
     )?;
+    // Chat commands (PLAN Phase 7): the worker holds the player + Jellyfin,
+    // the supervisor ferries messages/commands over the live connection.
+    let (chat_ev_tx, chat_ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (chat_out_tx, chat_out_rx) = tokio::sync::mpsc::unbounded_channel();
+    ts6_music_bot::ts::spawn_chat(
+        ts6_music_bot::ts::ChatCtx::new(player.clone(), Arc::clone(&jf), chat_wq.take()),
+        chat_ev_rx,
+        chat_out_tx,
+    );
     let (sup, sup_task) = spawn_supervisor(
         SupervisorOpts {
             host: cfg.ts_host.clone(),
@@ -154,6 +166,7 @@ async fn main() -> Result<()> {
         backend.clone(),
         prx,
         own_tx,
+        Some(ts6_music_bot::ts::conn_chat_wiring(chat_ev_tx, chat_out_rx)),
     );
 
     // --- gate watcher: presence forwarding + snapshot assertions ---

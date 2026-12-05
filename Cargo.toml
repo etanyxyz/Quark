@@ -29,8 +29,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # TS6 connectivity verified against 6.0.0-beta14 (Phase 1 gate); rev pinned,
 # newer than the old 0.2.0 crates.io release and includes TS6-era fixes.
-tsclientlib = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f", default-features = false, features = ["audio"] }
+tsclientlib = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f", default-features = false, features = ["audio", "unstable"] }
 tsproto-packets = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f" }
+tsproto-types = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f" }
+ts-bookkeeping = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f" }
 
 [profile.release]
 opt-level = 3

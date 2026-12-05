@@ -193,6 +193,16 @@ impl WebQuery {
             && cid.is_none_or(|c| num_of(row, "cid") == Some(c))
     }
 
+    /// Channel id of the client with this connection id (voice `clid`).
+    pub async fn client_channel(&self, clid: u16) -> Result<Option<u64>> {
+        Ok(self
+            .command("clientlist")
+            .await?
+            .iter()
+            .find(|r| num_of(r, "clid") == Some(clid as u64))
+            .and_then(|r| num_of(r, "cid")))
+    }
+
     /// Resolve a channel name to its id (v-server 1).
     pub async fn channel_cid(&self, name: &str) -> Result<u64> {
         self.command("channellist")

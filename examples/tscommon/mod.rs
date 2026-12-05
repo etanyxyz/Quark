@@ -24,6 +24,10 @@ pub struct Args {
     pub query: Option<String>,
     /// Join as a mic-muted client (server delivers no voice to it).
     pub mute: bool,
+    /// Scripted chat steps (repeatable `--say`), executed by examples/chatter.
+    pub say: Vec<String>,
+    /// Wait until this nickname is present before running the script.
+    pub wait_bot: Option<String>,
 }
 
 impl Args {
@@ -43,6 +47,8 @@ impl Args {
             max_big_gaps: 0,
             query: None,
             mute: false,
+            say: Vec::new(),
+            wait_bot: None,
         };
         while let Some(k) = argv.next() {
             let mut v = || {
@@ -59,6 +65,8 @@ impl Args {
                 "--no-tone" => out.no_tone = true,
                 "--max-big-gaps" => out.max_big_gaps = v()?.parse()?,
                 "--mute" => out.mute = true,
+                "--say" => out.say.push(v()?),
+                "--wait-bot" => out.wait_bot = Some(v()?),
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
