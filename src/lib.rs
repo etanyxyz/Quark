@@ -4,6 +4,7 @@
 pub mod config;
 pub mod audio;
 pub mod jellyfin;
+pub mod persist;
 pub mod player;
 pub mod ts;
 pub mod web;

@@ -94,6 +94,21 @@ async fn main() -> Result<()> {
         chat_ev_rx,
         chat_out_tx,
     );
+    // --- Phase 8: restore persisted state (never autoplays) ---
+    let state_path = cfg.state_path.clone();
+    match ts6_music_bot::persist::load(&jf, &state_path).await {
+        Ok(Some(st)) => {
+            tracing::info!(
+                "persist: restoring {} track(s), current #{}, pos {:.1}s, was_playing={}",
+                st.queue.len(), st.current, st.position, st.was_playing
+            );
+            ts6_music_bot::persist::apply(&player, st)?;
+        }
+        Ok(None) => tracing::info!("persist: no saved state to restore"),
+        Err(e) => tracing::warn!("persist: load failed: {e:#}"),
+    }
+    let _persist = ts6_music_bot::persist::spawn_watcher(player.clone(), state_path.clone());
+
     let (sup, sup_task) = spawn_supervisor(
         SupervisorOpts {
             host: cfg.ts_host.clone(),
@@ -155,6 +170,9 @@ async fn main() -> Result<()> {
     }
 
     println!("WEB-shutdown-requested");
+    if let Err(e) = ts6_music_bot::persist::save_now(&player, &state_path) {
+        tracing::warn!("persist: final save failed: {e:#}");
+    }
     // Stop the audio stream first so the queue cannot race the teardown.
     let _ = player.send(Command::Stop);
     let st = player.snapshot();

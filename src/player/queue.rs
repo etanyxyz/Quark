@@ -156,6 +156,29 @@ impl PlayQueue {
         id
     }
 
+    /// Restore a persisted queue: the saved order becomes the playback
+    /// order as-is (no reshuffle), cursor at `current`.
+    pub fn restore(
+        &mut self,
+        tracks: Vec<Track>,
+        current: usize,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) -> Option<EntryId> {
+        self.entries.clear();
+        self.order.clear();
+        self.history.clear();
+        self.next_id = 1;
+        for t in tracks {
+            let id = self.make_entry(t);
+            self.order.push(id);
+        }
+        self.shuffle = shuffle;
+        self.repeat = repeat;
+        self.cursor = current.min(self.order.len().saturating_sub(1));
+        self.current_id()
+    }
+
     /// Append tracks to the back. Returns their ids (insertion order).
     pub fn push_end(&mut self, tracks: Vec<Track>) -> Vec<EntryId> {
         let ids: Vec<_> = tracks

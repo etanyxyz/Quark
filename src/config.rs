@@ -42,6 +42,8 @@ pub struct Config {
     // Web GUI
     pub web_bind: String,
     pub web_password: String,
+    /// Phase 8 persistence file (queue/position/volume/modes).
+    pub state_path: std::path::PathBuf,
 
     // Behaviour
     pub idle_grace_secs: u64,
@@ -97,6 +99,9 @@ impl Config {
 
         let web_bind = optional("WEB_BIND").unwrap_or_else(|| "0.0.0.0:8080".into());
         let web_password = required("WEB_PASSWORD").context("WEB_PASSWORD is required")?;
+        let state_path = std::path::PathBuf::from(
+            optional("STATE_PATH").unwrap_or_else(|| "data/state.json".into()),
+        );
 
         let idle_grace_secs = parse_or("IDLE_GRACE_SECS", 60)?;
         let resume_on_return = parse_bool_or("RESUME_ON_RETURN", true)?;
@@ -132,6 +137,7 @@ impl Config {
             ts_query_api_key,
             web_bind,
             web_password,
+            state_path,
             idle_grace_secs,
             resume_on_return,
             default_volume,

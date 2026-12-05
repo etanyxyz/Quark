@@ -111,6 +111,17 @@ pub enum Command {
     /// Phase 5 integration points.
     SetConnection(ConnStatus),
     SetPresence(Presence),
+    /// Phase 8: replace the queue with a persisted one. Never starts audio;
+    /// `was_playing` decides whether the next connect resumes at `position`.
+    Restore {
+        tracks: Vec<Track>,
+        index: usize,
+        position: f64,
+        volume: u32,
+        shuffle: bool,
+        repeat: RepeatMode,
+        was_playing: bool,
+    },
 }
 
 /// Track-bytes provider: Jellyfin in production, canned in tests.
@@ -187,6 +198,7 @@ impl Player {
             pending_play: None,
             state: PlayState::Stopped,
             auto_paused: false,
+            resume_at: None,
             out: st,
             rx: cr,
         };
@@ -194,6 +206,13 @@ impl Player {
         let task = tokio::spawn(async move { actor.run(poll).await });
         (handle, task)
     }
+}
+
+/// Restored-but-not-started playback (Phase 8).
+#[derive(Debug, Clone, Copy)]
+struct ResumeAt {
+    position: Duration,
+    wanted: bool,
 }
 
 struct Actor {
@@ -212,6 +231,8 @@ struct Actor {
     state: PlayState,
     /// Paused by the presence engine (idle), not by a user.
     auto_paused: bool,
+    /// Phase 8: restored position, no backend job yet.
+    resume_at: Option<ResumeAt>,
     out: watch::Sender<Snapshot>,
     rx: mpsc::UnboundedReceiver<ActorMsg>,
 }
@@ -239,6 +260,7 @@ impl Actor {
     async fn on_command(&mut self, cmd: Command) {
         match cmd {
             Command::Play { tracks, start } => {
+                self.resume_at = None;
                 self.queue.clear();
                 self.prefetched.clear();
                 self.chained.clear();
@@ -258,7 +280,16 @@ impl Actor {
                 }
             }
             Command::Resume => {
-                if self.state == PlayState::Paused {
+                if let Some(r) = self.resume_at.take() {
+                    // Restored queue: starting means loading the current
+                    // track at the saved position.
+                    if let Some(e) = self.queue.current() {
+                        let id = e.id;
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                        self.start_entry(id, r.position.as_secs_f64());
+                    }
+                } else if self.state == PlayState::Paused {
                     self.state = PlayState::Playing;
                     self.backend.set_paused(false);
                     self.auto_paused = false;
@@ -283,10 +314,24 @@ impl Actor {
                 }
             }
             Command::ResyncAfterReturn => {
-                // The link was down; the ring/pacer ran dry meanwhile. Only
-                // touch audio if we were playing or auto-paused (a manual
-                // pause survives a reconnect as a pause).
-                if self.state == PlayState::Playing
+                // Phase 8: a restored queue resumes at its saved position
+                // when the saved state was "playing".
+                if let Some(r) = self.resume_at {
+                    if r.wanted
+                        && let Some(e) = self.queue.current()
+                    {
+                        // Restored while playing: resume at the saved point.
+                        self.resume_at = None;
+                        let id = e.id;
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                        self.start_entry(id, r.position.as_secs_f64());
+                    }
+                    // wanted=false: it was paused when saved — keep the
+                    // restored pause (and resume_at, which also guards the
+                    // empty-job "finished" tick).
+                    self.auto_paused = false;
+                } else if self.state == PlayState::Playing
                     || (self.state == PlayState::Paused && self.auto_paused)
                 {
                     self.state = PlayState::Playing;
@@ -298,8 +343,12 @@ impl Actor {
                     }
                 }
             }
-            Command::Stop => self.stop_now(),
+            Command::Stop => {
+                self.resume_at = None;
+                self.stop_now()
+            },
             Command::Next => {
+                self.resume_at = None;
                 match self.queue.advance_manual() {
                     Some(id) => {
                         self.state = PlayState::Playing;
@@ -312,6 +361,7 @@ impl Actor {
             Command::Prev => {
                 // Like most players: restart the current track when we are
                 // well into it, otherwise step back.
+                self.resume_at = None;
                 let pos = self.backend.progress().position;
                 let id = if pos > Duration::from_secs(3) {
                     self.queue.current().map(|e| e.id)
@@ -325,6 +375,15 @@ impl Actor {
                 }
             }
             Command::Seek { secs } => {
+                if let Some(r) = &mut self.resume_at {
+                    let dur = self
+                        .queue
+                        .current()
+                        .map_or(0.0, |e| e.track.duration.as_secs_f64());
+                    r.position = Duration::from_secs_f64(secs.clamp(0.0, dur));
+                    self.resume_at = Some(*r);
+                    return;
+                }
                 if let (Some(cur), Some((fid, file))) =
                     (self.queue.current().map(|e| e.id), self.current_file.clone())
                 {
@@ -403,6 +462,28 @@ impl Actor {
                 self.queue.clear();
                 self.prefetched.clear();
                 self.stop_now();
+            }
+            Command::Restore {
+                tracks,
+                index,
+                position,
+                volume,
+                shuffle,
+                repeat,
+                was_playing,
+            } => {
+                self.stop_now();
+                let cur = self.queue.restore(tracks, index, shuffle, repeat);
+                self.backend.set_volume(volume.min(100));
+                if cur.is_some() {
+                    // Restored: visible as paused at the saved position; no
+                    // audio until a connect/manual resume asks for it.
+                    self.state = PlayState::Paused;
+                    self.resume_at = Some(ResumeAt {
+                        position: Duration::from_secs_f64(position.max(0.0)),
+                        wanted: was_playing,
+                    });
+                }
             }
             Command::SetConnection(c) => self.out.send_modify(|s| s.connection = c),
             Command::SetPresence(p) => self.out.send_modify(|s| s.presence = p),
@@ -547,7 +628,14 @@ impl Actor {
 
         // Ran dry: only meaningful when no switch is already in flight and
         // nothing is chained (otherwise `finished` would be false).
-        if p.finished && self.pending_play.is_none() && self.chained.is_empty() {
+        // `finished` is true for an empty job list — that is the RESTORED
+        // (not yet started) state, not an ended track. Same for a restored
+        // pause: there is no job to finish.
+        if self.resume_at.is_none()
+            && p.finished
+            && self.pending_play.is_none()
+            && self.chained.is_empty()
+        {
             match self.queue.advance_on_finish() {
                 Some(id) => {
                     tracing::info!("player: current entry ran dry, auto-advance -> {id}");
@@ -596,6 +684,7 @@ impl Actor {
     /// Publish when anything observable changed, or the position moved > 0.25 s.
     fn publish(&mut self) {
         let p = self.backend.progress();
+        let restored = self.resume_at.map(|r| r.position);
         let cur = self.out.borrow();
         let structural = cur.state != self.state
             || cur.current.as_ref().map(|e| e.id) != self.queue.current().map(|e| e.id)
@@ -617,7 +706,7 @@ impl Actor {
         let snap = Snapshot {
             state: self.state,
             current: self.queue.current().cloned(),
-            position: p.position,
+            position: restored.unwrap_or(p.position),
             queue: self.queue.ordered(),
             shuffle: self.queue.shuffle(),
             repeat: self.queue.repeat(),
