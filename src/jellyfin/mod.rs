@@ -340,8 +340,7 @@ impl Jellyfin {
     }
 
     /// Full audio bytes of a track (`/Audio/{id}/stream?static=true`), capped.
-    pub async fn audio(&self, track_id: &str) -> Result<Bytes> {
-        let resp = self
+    pub async fn audio(&self, track_id: &str) -> Result<Bytes> {        let resp = self
             .get(
                 &format!("/Audio/{track_id}/stream"),
                 &[("static", "true".into()), ("deviceId", self.device_id.clone())],
@@ -357,6 +356,38 @@ impl Jellyfin {
             && len > self.max_track_bytes
         {
             bail!("track {track_id} is {len} bytes, over the configured limit");
+        }
+        read_capped(resp, self.max_track_bytes).await
+    }
+
+    /// Server-side transcode to `container` (e.g. "mp3") via
+    /// `/Audio/{id}/universal`, capped like [`audio`]. Used as fallback for
+    /// codecs symphonia cannot decode or files over the size cap.
+    pub async fn transcode(
+        &self,
+        track_id: &str,
+        container: &str,
+        max_bitrate_bps: u32,
+    ) -> Result<Bytes> {
+        let resp = self
+            .get(
+                &format!("/Audio/{track_id}/universal"),
+                &[
+                    ("container", container.to_owned()),
+                    ("audioCodec", container.to_owned()),
+                    ("maxStreamingBitrate", max_bitrate_bps.to_string()),
+                    ("deviceId", self.device_id.clone()),
+                ],
+                true,
+            )
+            .await?;
+        let status = resp.status();
+        if status != StatusCode::OK {
+            let body = resp.text().await.unwrap_or_default();
+            bail!(
+                "jellyfin transcode {track_id} -> HTTP {status}: {}",
+                truncate(&body, 200)
+            );
         }
         read_capped(resp, self.max_track_bytes).await
     }

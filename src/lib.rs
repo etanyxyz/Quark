@@ -2,4 +2,5 @@
 //! (Binary entry point in `main.rs`; integration tests link against this.)
 
 pub mod config;
+pub mod audio;
 pub mod jellyfin;

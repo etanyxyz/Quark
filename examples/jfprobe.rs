@@ -44,5 +44,24 @@ async fn main() -> Result<()> {
             Err(e) => println!("FAIL {path}: {e}"),
         }
     }
+
+    // --- transcode endpoint check ---
+    let albums = jf.albums(0, 1, None).await?;
+    let tracks = jf.album_tracks(&albums[0].id).await?;
+    if let Some(t) = tracks.first() {
+        println!("probe track: {:?} {:?} {:?}", t.title, t.container, t.codec);
+        match jf.transcode(&t.id, "mp3", 192_000).await {
+            Ok(b) => {
+                let parsable =
+                    ts6_music_bot::audio::source::probe_params(&b, Some("mp3")).is_ok();
+                println!(
+                    "transcode ok: {} bytes, decodable={parsable}, head={:02x?}",
+                    b.len(),
+                    &b[..4]
+                );
+            }
+            Err(e) => println!("transcode FAIL: {e}"),
+        }
+    }
     Ok(())
 }

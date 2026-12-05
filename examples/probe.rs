@@ -137,19 +137,36 @@ async fn main() -> Result<()> {
     );
 
     let mut ok = true;
-    if peak < 0.01 {
+    let min_peak = if args.no_tone { 0.02 } else { 0.01 };
+    if peak < min_peak {
         println!("PROBE FAIL: silent (peak {peak:.4})");
         ok = false;
     }
-    if (best_freq - args.freq).abs() > 15.0 || best_mag < ref_mag * 1.5 {
+    if !args.no_tone
+        && ((best_freq - args.freq).abs() > 15.0 || best_mag < ref_mag * 1.5)
+    {
         println!(
             "PROBE FAIL: expected {:.0}Hz tone, found {best_freq:.0}Hz mag {best_mag:.4} vs ref {ref_mag:.4}",
             args.freq
         );
         ok = false;
     }
-    if max_gap_ms > 60.0 && packet_times.len() > 10 {
-        println!("PROBE FAIL: max inter-packet gap {max_gap_ms:.1}ms > 60ms");
+    if args.no_tone && rms < 0.004 {
+        println!("PROBE FAIL: music too quiet (rms {rms:.4})");
+        ok = false;
+    }
+    let expected_pkts = args.seconds * 40 * 8 / 10; // 50 pkt/s minus 20% slack
+    if (packet_times.len() as u64) < expected_pkts {
+        println!(
+            "PROBE FAIL: only {} packets in {}s (< {expected_pkts})",
+            packet_times.len(),
+            args.seconds
+        );
+        ok = false;
+    }
+    let max_gap_allowed = if args.no_tone { 45.0 } else { 60.0 };
+    if max_gap_ms > max_gap_allowed && packet_times.len() > 10 {
+        println!("PROBE FAIL: max inter-packet gap {max_gap_ms:.1}ms > {max_gap_allowed:.0}ms");
         ok = false;
     }
     if ok {

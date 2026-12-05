@@ -15,6 +15,10 @@ pub struct Args {
     pub identity: String,
     pub seconds: u64,
     pub freq: f32,
+    /// Skip the tone-frequency assertion (for music, not test tones).
+    pub no_tone: bool,
+    /// Free-text track search (play example).
+    pub query: Option<String>,
 }
 
 impl Args {
@@ -22,7 +26,7 @@ impl Args {
         let mut argv = std::env::args().skip(1);
         let address = argv
             .next()
-            .context("usage: <address:port> [--channel Music] [--seconds 10] [--identity data/x.json] [--nick N] [--freq 440]")?;
+            .context("usage: <address:port> [--channel Music] [--seconds 10] [--identity data/x.json] [--nick N] [--freq 440] [--no-tone] [--query term]")?;
         let mut out = Self {
             address,
             channel: "Music".into(),
@@ -30,6 +34,8 @@ impl Args {
             identity: "data/spike-identity.json".into(),
             seconds: 10,
             freq: 440.0,
+            no_tone: false,
+            query: None,
         };
         while let Some(k) = argv.next() {
             let mut v = || {
@@ -42,6 +48,8 @@ impl Args {
                 "--identity" => out.identity = v()?,
                 "--seconds" => out.seconds = v()?.parse()?,
                 "--freq" => out.freq = v()?.parse()?,
+                "--query" => out.query = Some(v()?),
+                "--no-tone" => out.no_tone = true,
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
