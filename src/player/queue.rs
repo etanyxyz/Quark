@@ -44,8 +44,9 @@ pub struct PlayQueue {
     repeat: RepeatMode,
     /// xorshift64* state so tests are deterministic.
     rng: u64,
-    /// Order-positions visited via skip/back (for `prev`).
-    history: Vec<usize>,
+    /// Entries visited via skip/back (for `prev`), stored as ids so queue
+    /// reorders and shuffle toggles cannot invalidate them.
+    history: Vec<EntryId>,
 }
 
 impl PlayQueue {
@@ -269,7 +270,9 @@ impl PlayQueue {
             return None;
         }
         if self.cursor + 1 < self.order.len() {
-            self.history.push(self.cursor);
+            if let Some(cur) = self.current_id() {
+                self.history.push(cur);
+            }
             self.cursor += 1;
             Some(self.order[self.cursor])
         } else if self.repeat == RepeatMode::All && !self.order.is_empty() {
@@ -288,11 +291,12 @@ impl PlayQueue {
     /// User "prev": restart the current track if it has been playing a while,
     /// else walk the history (or the linear predecessor).
     pub fn back(&mut self) -> Option<EntryId> {
-        if let Some(pos) = self.history.pop() {
-            if pos < self.order.len() {
+        while let Some(id) = self.history.pop() {
+            if let Some(pos) = self.position_of_id(id) {
                 self.cursor = pos;
                 return Some(self.order[self.cursor]);
             }
+            // Entry was removed meanwhile: skip it and try the next history id.
         }
         if self.cursor > 0 {
             self.cursor -= 1;
@@ -306,7 +310,9 @@ impl PlayQueue {
     pub fn jump(&mut self, pos: usize) -> Option<EntryId> {
         if pos < self.order.len() {
             if pos != self.cursor {
-                self.history.push(self.cursor);
+                if let Some(cur) = self.current_id() {
+                    self.history.push(cur);
+                }
             }
             self.cursor = pos;
             Some(self.order[self.cursor])
@@ -325,12 +331,7 @@ impl PlayQueue {
         let was_current = pos == self.cursor;
         self.order.remove(pos);
         self.entries.retain(|e| e.id != id);
-        self.history.retain(|&h| h != pos);
-        for h in self.history.iter_mut() {
-            if *h > pos {
-                *h -= 1;
-            }
-        }
+        self.history.retain(|&h| h != id);
         if pos < self.cursor {
             self.cursor -= 1;
         }
@@ -388,7 +389,9 @@ mod tests {
             id: format!("t{n}"),
             title: format!("Track {n}"),
             artists: vec!["A".into()],
+            artist_ids: vec![],
             album: None,
+            album_id: None,
             duration: Duration::from_secs(100 + n as u64),
             cover_item_id: None,
             normalization_gain: None,
@@ -537,5 +540,34 @@ mod tests {
         // ids never reused
         let a = q.push_end(vec![track(3)]);
         assert_eq!(a, vec![3]);
+    }
+
+    #[test]
+    fn prev_survives_reorder_and_shuffle_toggle() {
+        // Regression: history stored order positions, so reordering or
+        // toggling shuffle made "prev" resume the wrong track.
+        let mut q = PlayQueue::new(5);
+        q.push_end(vec![track(1), track(2), track(3)]);
+        q.advance_manual(); // current 2, history [1]
+        assert!(q.reposition(3, 0)); // order [3,1,2]
+        assert_eq!(q.back(), Some(1)); // the track actually played before
+        assert_eq!(q.current().unwrap().id, 1);
+        // Shuffle toggle must not invalidate history either.
+        q.advance_manual(); // current 2 again (order [3,1,2] -> cursor 2)
+        let cur = q.current().unwrap().id;
+        q.set_shuffle(true);
+        q.set_shuffle(false);
+        assert_eq!(q.current().unwrap().id, cur);
+        assert_eq!(q.back(), Some(1));
+    }
+
+    #[test]
+    fn prev_skips_removed_history_entries() {
+        let mut q = PlayQueue::new(5);
+        q.push_end(vec![track(1), track(2), track(3)]);
+        q.advance_manual(); // 2, history [1]
+        q.advance_manual(); // 3, history [1,2]
+        q.remove(2); // history entry gone
+        assert_eq!(q.back(), Some(1)); // skips removed 2, lands on 1
     }
 }

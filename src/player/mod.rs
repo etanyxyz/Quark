@@ -17,6 +17,7 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 
+use crate::audio::settings::AudioSettings;
 use crate::audio::source::EncodedFile;
 use crate::jellyfin::models::Track;
 
@@ -51,6 +52,16 @@ pub enum Presence {
     Occupied,
 }
 
+/// One recently-played track (unix seconds), newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryEntry {
+    pub track: Track,
+    pub at: u64,
+}
+
+/// Cap of the recently-played ring (persisted + shown in the UI).
+pub const HISTORY_MAX: usize = 50;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub state: PlayState,
@@ -65,6 +76,12 @@ pub struct Snapshot {
     pub presence: Presence,
     /// Last recoverable error (Jellyfin fetch/decode failure etc.) for the GUI.
     pub last_error: Option<String>,
+    /// Whisper-mode sending (bypasses TS6's 500-byte normal-voice cap).
+    pub whisper: bool,
+    /// Opus codec quality in kbps (live setting).
+    pub bitrate_kbps: u32,
+    /// Recently played, newest first.
+    pub history: Vec<HistoryEntry>,
 }
 
 impl Default for Snapshot {
@@ -80,6 +97,9 @@ impl Default for Snapshot {
             connection: ConnStatus::Disconnected,
             presence: Presence::Unknown,
             last_error: None,
+            whisper: false,
+            bitrate_kbps: crate::audio::settings::MAX_NORMAL_KBPS,
+            history: Vec::new(),
         }
     }
 }
@@ -99,6 +119,9 @@ pub enum Command {
     Volume { percent: u32 },
     Shuffle { on: bool },
     Repeat { mode: RepeatMode },
+    /// Live audio output settings (web UI): whisper mode + codec quality.
+    /// `None` fields keep their current value; safety clamps apply.
+    AudioSettings { whisper: Option<bool>, bitrate_kbps: Option<u32> },
     Enqueue { tracks: Vec<Track>, mode: EnqueueMode },
     Remove { id: EntryId },
     Move { id: EntryId, to: usize },
@@ -124,6 +147,9 @@ pub enum Command {
         shuffle: bool,
         repeat: RepeatMode,
         was_playing: bool,
+        whisper: bool,
+        bitrate_kbps: u32,
+        history: Vec<HistoryEntry>,
     },
 }
 
@@ -174,25 +200,31 @@ impl Player {
         fetcher: Arc<dyn Fetcher>,
         backend: AudioBackend,
         volume: u32,
+        settings: AudioSettings,
     ) -> (PlayerHandle, tokio::task::JoinHandle<()>) {
-        Self::spawn_with(fetcher, backend, volume, Duration::from_millis(200))
+        Self::spawn_with(fetcher, backend, volume, settings, Duration::from_millis(200))
     }
 
     fn spawn_with(
         fetcher: Arc<dyn Fetcher>,
         backend: AudioBackend,
         volume: u32,
+        settings: AudioSettings,
         poll: Duration,
     ) -> (PlayerHandle, tokio::task::JoinHandle<()>) {
         let (ct, cr) = mpsc::unbounded_channel::<ActorMsg>();
+        let (whisper, bitrate_kbps) = settings.snapshot();
         let (st, sr) = watch::channel(Snapshot {
             volume,
+            whisper,
+            bitrate_kbps,
             ..Default::default()
         });
         let mut actor = Actor {
             queue: PlayQueue::new(0x9E37_79B9_7F4A_7C15),
             backend,
             fetcher,
+            settings,
             tx: ct.clone(),
             prefetched: HashMap::new(),
             fetching: HashSet::new(),
@@ -203,6 +235,7 @@ impl Player {
             auto_paused: false,
             resume_at: None,
             last_error: None,
+            history: Vec::new(),
             out: st,
             rx: cr,
         };
@@ -223,6 +256,8 @@ struct Actor {
     queue: PlayQueue,
     backend: AudioBackend,
     fetcher: Arc<dyn Fetcher>,
+    /// Shared with the pacer (bitrate) and supervisor (whisper wrapping).
+    settings: AudioSettings,
     tx: mpsc::UnboundedSender<ActorMsg>,
     prefetched: HashMap<EntryId, Arc<EncodedFile>>,
     fetching: HashSet<EntryId>,
@@ -239,6 +274,8 @@ struct Actor {
     resume_at: Option<ResumeAt>,
     /// Phase 10: last recoverable error, surfaced in the GUI.
     last_error: Option<String>,
+    /// Recently played ring, newest first (persisted via SavedState).
+    history: Vec<HistoryEntry>,
     out: watch::Sender<Snapshot>,
     rx: mpsc::UnboundedReceiver<ActorMsg>,
 }
@@ -408,6 +445,10 @@ impl Actor {
             Command::Volume { percent } => self.backend.set_volume(percent.min(100)),
             Command::Shuffle { on } => self.queue.set_shuffle(on),
             Command::Repeat { mode } => self.queue.set_repeat(mode),
+            Command::AudioSettings { whisper, bitrate_kbps } => {
+                let (w, b) = self.settings.configure(whisper, bitrate_kbps);
+                tracing::info!("player: audio settings -> whisper={w} bitrate={b}kbps");
+            }
             Command::Enqueue { tracks, mode } => {
                 let ids = match mode {
                     EnqueueMode::End => self.queue.push_end(tracks),
@@ -477,10 +518,16 @@ impl Actor {
                 shuffle,
                 repeat,
                 was_playing,
+                whisper,
+                bitrate_kbps,
+                history,
             } => {
                 self.stop_now();
                 let cur = self.queue.restore(tracks, index, shuffle, repeat);
                 self.backend.set_volume(volume.min(100));
+                self.settings.configure(Some(whisper), Some(bitrate_kbps));
+                self.history = history;
+                self.history.truncate(HISTORY_MAX);
                 if cur.is_some() {
                     // Restored: visible as paused at the saved position; no
                     // audio until a connect/manual resume asks for it.
@@ -533,6 +580,19 @@ impl Actor {
         });
         self.current_file = Some((id, Arc::clone(file)));
         self.pending_play = None;
+        // Recently-played ring: one entry per track start, consecutive
+        // restarts of the same track collapsed.
+        if let Some(entry) = self.find_entry(id) {
+            let same = self.history.first().map(|h| h.track.id == entry.track.id).unwrap_or(false);
+            if !same {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.history.insert(0, HistoryEntry { track: entry.track, at });
+                self.history.truncate(HISTORY_MAX);
+            }
+        }
     }
 
     fn start_fetch(&mut self, id: EntryId) {
@@ -724,19 +784,47 @@ impl Actor {
     fn publish(&mut self) {
         let p = self.backend.progress();
         let restored = self.resume_at.map(|r| r.position);
+        let (whisper, bitrate_kbps) = self.settings.snapshot();
+        // While a track switch is still fetching, keep showing the entry that
+        // is actually audible: queue.current() has already moved on, and
+        // publishing it would run title/cover/position ahead of the audio
+        // (the "now playing desync"). With nothing audible yet, show the
+        // pending target so first-play doesn't flash "Nothing playing".
+        let current = if self.pending_play.is_some() {
+            self.current_file
+                .as_ref()
+                .and_then(|(id, _)| self.find_entry(*id))
+                .or_else(|| self.queue.current().cloned())
+        } else {
+            self.queue.current().cloned()
+        };
         let cur = self.out.borrow();
+        // Position must belong to the published entry: right after a switch
+        // the backend can still report the retiring job for a tick or two.
+        let position = restored.unwrap_or_else(|| {
+            if p.entry_id == current.as_ref().map(|e| e.id) {
+                p.position
+            } else {
+                Duration::ZERO
+            }
+        });
         let structural = cur.state != self.state
-            || cur.current.as_ref().map(|e| e.id) != self.queue.current().map(|e| e.id)
+            || cur.current.as_ref().map(|e| e.id) != current.as_ref().map(|e| e.id)
             || cur.shuffle != self.queue.shuffle()
             || cur.repeat != self.queue.repeat()
             || cur.volume != self.backend.volume()
+            || cur.whisper != whisper
+            || cur.bitrate_kbps != bitrate_kbps
+            || cur.history.len() != self.history.len()
+            || cur.history.first().map(|h| (&h.track.id, h.at))
+                != self.history.first().map(|h| (&h.track.id, h.at))
             || cur.queue.len() != self.queue.len()
             || cur.queue
                 .iter()
                 .map(|e| e.id)
                 .ne(self.queue.ordered().iter().map(|e| e.id));
         let pos_moved = {
-            let diff = p.position.max(cur.position) - p.position.min(cur.position);
+            let diff = position.max(cur.position) - position.min(cur.position);
             diff >= Duration::from_millis(250) || structural
         };
         if !pos_moved {
@@ -744,8 +832,8 @@ impl Actor {
         }
         let snap = Snapshot {
             state: self.state,
-            current: self.queue.current().cloned(),
-            position: restored.unwrap_or(p.position),
+            current,
+            position,
             queue: self.queue.ordered(),
             shuffle: self.queue.shuffle(),
             repeat: self.queue.repeat(),
@@ -753,6 +841,9 @@ impl Actor {
             connection: cur.connection,
             presence: cur.presence,
             last_error: self.last_error.clone(),
+            whisper,
+            bitrate_kbps,
+            history: self.history.clone(),
         };
         drop(cur);
         let _ = self.out.send(snap);
@@ -796,7 +887,9 @@ mod tests {
             id: format!("t{n}"),
             title: format!("T{n}"),
             artists: vec!["A".into()],
+            artist_ids: vec![],
             album: None,
+            album_id: None,
             duration: Duration::from_secs_f64(secs),
             cover_item_id: None,
             normalization_gain: None,
@@ -813,9 +906,15 @@ mod tests {
     }
 
     fn ctx() -> Ctx {
-        let (b, t) = AudioBackend::spawn(0, 100, |_| true).unwrap();
-        let (h, _task) =
-            Player::spawn_with(Arc::new(TestFetcher), b.clone(), 100, Duration::from_millis(50));
+        let settings = AudioSettings::new(false, 128);
+        let (b, t) = AudioBackend::spawn(settings.clone(), 100, |_| true).unwrap();
+        let (h, _task) = Player::spawn_with(
+            Arc::new(TestFetcher),
+            b.clone(),
+            100,
+            settings,
+            Duration::from_millis(50),
+        );
         Ctx { h, _b: b, t }
     }
 
@@ -850,6 +949,63 @@ mod tests {
         assert_eq!(s.queue.len(), 2);
         assert_eq!(s.current.map(|e| e.id), Some(2));
         c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn next_keeps_showing_audible_track_while_fetching() {
+        // Regression: the snapshot used to publish queue.current() as soon as
+        // Next moved the cursor, so title/cover/position ran ahead of the
+        // audio while the new file was still downloading (UI desync).
+        struct SlowSecondFetcher;
+        impl Fetcher for SlowSecondFetcher {
+            fn fetch(
+                &self,
+                track: Track,
+            ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>> {
+                let secs = track.duration.as_secs_f64();
+                let slow = track.id == "t2";
+                Box::pin(async move {
+                    if slow {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    Ok(tone_wav_file(secs))
+                })
+            }
+        }
+        let settings = AudioSettings::new(false, 128);
+        let (b, t) = AudioBackend::spawn(settings.clone(), 100, |_| true).unwrap();
+        let (h, _task) = Player::spawn_with(
+            Arc::new(SlowSecondFetcher),
+            b.clone(),
+            100,
+            settings,
+            Duration::from_millis(50),
+        );
+        // 60 s tracks: beyond PREFETCH_SECS, so entry 2 is not prefetched
+        // before Next and the slow fetch is actually in flight.
+        h.send(Command::Play {
+            tracks: vec![ttrack(1, 60.0), ttrack(2, 60.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&h, 2000, |s| {
+            s.state == PlayState::Playing
+                && s.current.as_ref().map(|e| e.id) == Some(1)
+                && s.position > Duration::from_millis(150)
+        })
+        .await;
+        h.send(Command::Next).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let s = h.snapshot();
+        assert_eq!(
+            s.current.as_ref().map(|e| e.track.title.as_str()),
+            Some("T1"),
+            "now playing must stay on the audible track while the next fetches"
+        );
+        let s = wait_for(&h, 3000, |s| s.current.as_ref().map(|e| e.id) == Some(2)).await;
+        assert_eq!(s.current.map(|e| e.track.title), Some("T2".into()));
+        h.send(Command::Stop).unwrap();
+        t.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1074,6 +1230,56 @@ mod tests {
         c.h.send(Command::Clear).unwrap();
         let s = wait_for(&c.h, 500, |s| s.state == PlayState::Stopped && s.queue.is_empty()).await;
         assert_eq!(s.state, PlayState::Stopped);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audio_settings_command_updates_snapshot_with_clamps() {
+        let c = ctx();
+        // Whisper off: high bitrate requests clamp to the safe normal cap.
+        c.h.send(Command::AudioSettings { whisper: Some(false), bitrate_kbps: Some(510) })
+            .unwrap();
+        let s = wait_for(&c.h, 500, |s| s.bitrate_kbps == 128).await;
+        assert!(!s.whisper);
+        assert_eq!(s.bitrate_kbps, 128);
+        // Whisper on unlocks the full range.
+        c.h.send(Command::AudioSettings { whisper: Some(true), bitrate_kbps: Some(384) })
+            .unwrap();
+        let s = wait_for(&c.h, 500, |s| s.whisper && s.bitrate_kbps == 384).await;
+        assert_eq!(s.bitrate_kbps, 384);
+        // Partial update keeps the other field.
+        c.h.send(Command::AudioSettings { whisper: None, bitrate_kbps: Some(510) })
+            .unwrap();
+        let s = wait_for(&c.h, 500, |s| s.bitrate_kbps == 510).await;
+        assert!(s.whisper);
+        // Turning whisper off caps the live bitrate.
+        c.h.send(Command::AudioSettings { whisper: Some(false), bitrate_kbps: None })
+            .unwrap();
+        let s = wait_for(&c.h, 500, |s| !s.whisper).await;
+        assert_eq!(s.bitrate_kbps, 128);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_carries_audio_settings() {
+        let c = ctx();
+        c.h.send(Command::Restore {
+            tracks: vec![ttrack(1, 5.0)],
+            index: 0,
+            position: 2.0,
+            volume: 55,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            was_playing: true,
+            whisper: true,
+            bitrate_kbps: 256,
+            history: vec![],
+        })
+        .unwrap();
+        let s = wait_for(&c.h, 600, |s| s.whisper && s.bitrate_kbps == 256).await;
+        assert_eq!(s.state, PlayState::Paused); // restored, never autoplays
+        assert_eq!(s.volume, 55);
+        assert_eq!(s.queue.len(), 1);
         c.t.shutdown();
     }
 }

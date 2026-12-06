@@ -3,7 +3,8 @@
 //! Commands arrive as channel/private text messages from the bookkeeping
 //! stream; the supervisor forwards them here, and this module parses,
 //! dispatches against the same [`PlayerHandle`] as the web API, and answers
-//! with concise, rate-limited chat replies.
+//! with concise, rate-limited chat replies. A poke is forwarded as
+//! `!weblogin` (private reply with the one-time login link).
 //!
 //! Pure parsing/formatting lives in this file with unit tests; the spawned
 //! task (`spawn_chat`) does the async work (Jellyfin search, player commands).
@@ -108,7 +109,8 @@ pub fn parse(text: &str) -> Option<Cmd<'_>> {
 }
 
 const HELP: &str = "!play <q|n> !search <q> !queue !next !prev !pause !resume !stop \
-!np !vol [0-100] !shuffle [on|off] !repeat [off|one|all] !clear !summon !weblogin !help";
+!np !vol [0-100] !shuffle [on|off] !repeat [off|one|all] !clear !summon !weblogin !help \
+(poke me = !weblogin)";
 
 fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
@@ -491,7 +493,9 @@ mod tests {
             id: format!("id{id}"),
             title: title.into(),
             artists: vec!["Band".into()],
+            artist_ids: vec![],
             album: Some("Album".into()),
+            album_id: None,
             duration: StdDuration::from_secs(263),
             cover_item_id: None,
             normalization_gain: None,
@@ -513,6 +517,7 @@ mod tests {
             connection: ConnStatus::Connected,
             presence: crate::player::Presence::Occupied,
             last_error: None,
+            ..Default::default()
         };
         let np = now_playing(&s);
         assert!(np.starts_with("▶ First — Band [1:05/4:23]"), "np: {np}");

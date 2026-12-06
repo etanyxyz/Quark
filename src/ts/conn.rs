@@ -20,6 +20,7 @@ use tsproto_packets::packets::{
 };
 use tsproto_types::ClientId;
 
+use crate::audio::settings::AudioSettings;
 use crate::config::{ChannelTarget, PresenceMode};
 use crate::player::{AudioBackend, Command, ConnStatus, PlayerHandle, Presence};
 use crate::ts::chat::{ChatEvent, ChatReply};
@@ -44,6 +45,9 @@ pub struct SupervisorOpts {
     pub resume_on_return: bool,
     /// True: stereo "Opus Music" codec (music bot); false: mono Opus Voice.
     pub music_codec: bool,
+    /// Live output settings: whisper mode wraps frames as channel whispers
+    /// (TS6 allows 9000-byte whisper packets vs 500 for normal voice).
+    pub settings: AudioSettings,
     /// Query mode only: seconds without humans before the bot may disconnect
     /// (presence task decides; the supervisor honours `up` flips).
     pub idle_grace: Duration,
@@ -374,6 +378,10 @@ async fn session(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut empty_since: Option<Instant> = None;
     let mut auto_paused = false;
+    // Whisper target: the bot's current channel (follows !summon moves).
+    // Refreshed on the poll tick; until known, whisper frames fall back to
+    // normal voice so the stream never stalls.
+    let mut whisper_cid: Option<u64> = None;
 
     let end: SessionEnd = loop {
         // Same shape as examples/play.rs: the stream future owns the only
@@ -398,12 +406,18 @@ async fn session(
                                 if Some(invoker.id) == own_client {
                                     continue; // our own message
                                 }
-                                let private = matches!(target, MessageTarget::Client(_));
+                                // A poke is a shortcut for !weblogin: reply
+                                // privately with the one-time login link.
+                                let (text, private) = match target {
+                                    MessageTarget::Poke(_) => ("!weblogin".to_string(), true),
+                                    MessageTarget::Client(_) => (message, true),
+                                    _ => (message, false),
+                                };
                                 let _ = tx.send(ChatEvent {
                                     invoker_id: invoker.id.0,
                                     invoker_name: invoker.name,
                                     private,
-                                    text: message,
+                                    text,
                                 });
                             }
                         }
@@ -467,15 +481,28 @@ async fn session(
             },
             pkt = audio_rx.recv() => match pkt {
                 Some(bytes) => {
-                    let out = OutAudio::new(&AudioData::C2S {
-                        id: 0,
-                        codec: if opts.music_codec {
-                            CodecType::OpusMusic
-                        } else {
-                            CodecType::OpusVoice
-                        },
-                        data: &bytes,
-                    });
+                    let codec = if opts.music_codec {
+                        CodecType::OpusMusic
+                    } else {
+                        CodecType::OpusVoice
+                    };
+                    // Whisper mode: channel-targeted whisper packets bypass
+                    // TS6's 500-byte normal-voice cap (9000-byte allowance),
+                    // unlocking bitrates up to the Opus maximum of 510 kbps.
+                    let out = match (opts.settings.whisper(), whisper_cid) {
+                        (true, Some(cid)) => OutAudio::new(&AudioData::C2SWhisper {
+                            id: 0,
+                            codec,
+                            channels: vec![cid],
+                            clients: vec![],
+                            data: &bytes,
+                        }),
+                        _ => OutAudio::new(&AudioData::C2S {
+                            id: 0,
+                            codec,
+                            data: &bytes,
+                        }),
+                    };
                     if con.send_audio(out).is_err() {
                         break SessionEnd::Lost;
                     }
@@ -501,12 +528,17 @@ async fn session(
                 }
             }
             _ = poll.tick() => {
-                // Keep the presence poller's self-exclusion fresh: the
-                // own-client row may have appeared only after connect.
-                if let Some(d) = own_client_dbid(&con) {
-                    if *own_dbid_tx.borrow() != Some(d) {
-                        let _ = own_dbid_tx.send(Some(d));
+                // Keep the presence poller's self-exclusion fresh and track
+                // the bot's current channel for whisper targeting. One
+                // get_state serves both (the own-client row may appear only
+                // after connect).
+                if let Ok(st) = con.get_state() {
+                    if let Some(d) = st.clients.get(&st.own_client).map(|c| c.database_id.0) {
+                        if *own_dbid_tx.borrow() != Some(d) {
+                            let _ = own_dbid_tx.send(Some(d));
+                        }
                     }
+                    whisper_cid = st.clients.get(&st.own_client).map(|c| c.channel.0);
                 }
                 if ctl.shutdown_requested() { break SessionEnd::WantedDown; }
                 if opts.mode == PresenceMode::Query && !ctl.want_up() {

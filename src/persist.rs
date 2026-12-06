@@ -35,6 +35,10 @@ pub struct SavedTrack {
     codec: Option<String>,
     size_bytes: Option<u64>,
     normalization_gain: Option<f32>,
+    #[serde(default)]
+    artist_ids: Vec<String>,
+    #[serde(default)]
+    album_id: Option<String>,
 }
 
 impl From<&Track> for SavedTrack {
@@ -50,6 +54,8 @@ impl From<&Track> for SavedTrack {
             codec: t.codec.clone(),
             size_bytes: t.size_bytes,
             normalization_gain: t.normalization_gain,
+            artist_ids: t.artist_ids.clone(),
+            album_id: t.album_id.clone(),
         }
     }
 }
@@ -60,7 +66,9 @@ impl SavedTrack {
             id: self.id,
             title: self.title,
             artists: self.artists,
+            artist_ids: self.artist_ids,
             album: self.album,
+            album_id: self.album_id,
             duration: Duration::from_secs_f64(self.duration.max(0.0)),
             cover_item_id: self.cover,
             container: self.container,
@@ -69,6 +77,13 @@ impl SavedTrack {
             normalization_gain: self.normalization_gain,
         }
     }
+}
+
+/// One recently-played entry (track + unix seconds), newest first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedHistory {
+    pub track: SavedTrack,
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +98,18 @@ pub struct SavedState {
     pub shuffle: bool,
     pub repeat: String,
     pub was_playing: bool,
+    /// Audio output settings (absent in pre-whisper state files).
+    #[serde(default)]
+    pub whisper: bool,
+    #[serde(default = "default_bitrate_kbps")]
+    pub bitrate_kbps: u32,
+    /// Recently played, newest first (absent in older state files).
+    #[serde(default)]
+    pub history: Vec<SavedHistory>,
+}
+
+fn default_bitrate_kbps() -> u32 {
+    crate::audio::settings::MAX_NORMAL_KBPS
 }
 
 fn repeat_str(r: RepeatMode) -> &'static str {
@@ -120,6 +147,13 @@ fn from_snapshot(s: &Snapshot) -> SavedState {
         shuffle: s.shuffle,
         repeat: repeat_str(s.repeat).to_string(),
         was_playing: s.state == PlayState::Playing,
+        whisper: s.whisper,
+        bitrate_kbps: s.bitrate_kbps,
+        history: s
+            .history
+            .iter()
+            .map(|h| SavedHistory { track: SavedTrack::from(&h.track), at: h.at })
+            .collect(),
     }
 }
 
@@ -260,7 +294,12 @@ pub fn restore_parts(st: SavedState) -> (Vec<Track>, usize, f64, u32, bool, Repe
 }
 
 /// Used by the assembly at startup: apply a loaded state to the player.
-pub fn apply(player: &PlayerHandle, st: SavedState) -> Result<()> {
+pub fn apply(player: &PlayerHandle, mut st: SavedState) -> Result<()> {
+    let (whisper, bitrate_kbps) = (st.whisper, st.bitrate_kbps);
+    let history = std::mem::take(&mut st.history)
+        .into_iter()
+        .map(|h| crate::player::HistoryEntry { track: h.track.into_track(), at: h.at })
+        .collect();
     let (tracks, index, position, volume, shuffle, repeat, was_playing) = restore_parts(st);
     player.send(crate::player::Command::Restore {
         tracks,
@@ -270,6 +309,9 @@ pub fn apply(player: &PlayerHandle, st: SavedState) -> Result<()> {
         shuffle,
         repeat,
         was_playing,
+        whisper,
+        bitrate_kbps,
+        history,
     })
 }
 
@@ -283,7 +325,9 @@ mod tests {
             id: id.into(),
             title: title.into(),
             artists: vec!["A".into()],
+            artist_ids: vec![],
             album: Some("B".into()),
+            album_id: None,
             duration: Duration::from_secs(200),
             cover_item_id: None,
             normalization_gain: None,
@@ -309,6 +353,9 @@ mod tests {
             connection: ConnStatus::Connected,
             presence: Presence::Occupied,
             last_error: None,
+            whisper: true,
+            bitrate_kbps: 256,
+            history: vec![],
         };
         let st = from_snapshot(&s);
         assert_eq!(st.current, 1);
@@ -316,6 +363,8 @@ mod tests {
         assert_eq!(st.queue.len(), 2);
         assert!(st.was_playing);
         assert_eq!(st.repeat, "one");
+        assert!(st.whisper);
+        assert_eq!(st.bitrate_kbps, 256);
 
         let (tracks, index, pos, vol, sh, rep, playing) = restore_parts(st.clone());
         assert_eq!((tracks.len(), index, vol, sh, rep, playing), (2, 1, 42, true, RepeatMode::One, true));
@@ -343,12 +392,35 @@ mod tests {
             shuffle: false,
             repeat: "off".into(),
             was_playing: false,
+            whisper: false,
+            bitrate_kbps: 128,
+            history: vec![SavedHistory { track: SavedTrack::from(&track("h", "H")), at: 42 }],
         };
         write_atomic(&path, &st).unwrap();
         let raw: SavedState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(raw.position, 12.0);
+        assert_eq!(raw.history.len(), 1);
+        assert_eq!(raw.history[0].track.id, "h");
+        assert_eq!(raw.history[0].at, 42);
         assert!(!path.with_extension("json.tmp").exists(), "tmp must be renamed away");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pre_whisper_state_files_load_with_defaults() {
+        // A state.json written before audio settings existed must still load.
+        let old = r#"{
+            "version": 1, "saved_at": 7,
+            "queue": [{"id":"a","title":"A","artists":["X"],"album":null,
+                       "duration":10.0,"cover":null,"container":null,
+                       "codec":null,"size_bytes":null,"normalization_gain":null}],
+            "current": 0, "position": 1.0, "volume": 30,
+            "shuffle": false, "repeat": "off", "was_playing": true
+        }"#;
+        let st: SavedState = serde_json::from_str(old).unwrap();
+        assert!(!st.whisper);
+        assert_eq!(st.bitrate_kbps, 128);
+        assert!(st.was_playing);
     }
 
     #[test]

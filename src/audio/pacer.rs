@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::encoder::{CHANNELS, FRAME_STEREO_SAMPLES, OpusEncoder};
 use crate::audio::ring::PcmRing;
+use crate::audio::settings::AudioSettings;
 
 const TICK_MS: u64 = 20;
 
@@ -101,10 +102,13 @@ pub fn ramp_apply(frame: &mut [f32], from: f32, to: f32) -> f32 {
 
 /// Blocking pacer loop; run on its own thread. `sink` gets encoded Opus
 /// payloads and returns false to abort (e.g. the TS connection died).
+/// `settings` supplies the live bitrate (codec quality) — changes apply on
+/// the next tick without restarting the stream.
 pub fn run(
     ring: &PcmRing,
     controls: &PacerControls,
     enc: &mut OpusEncoder,
+    settings: &AudioSettings,
     mut sink: impl FnMut(&[u8]) -> bool,
 ) -> PacerStats {
     let mut stats = PacerStats::default();
@@ -163,6 +167,15 @@ pub fn run(
             }
         }
 
+        // Live codec-quality changes (web UI / restore): re-target the encoder
+        // only when the setting actually moved.
+        let want_bps = settings.bitrate_kbps() * 1000;
+        if want_bps != enc.bitrate() {
+            if let Err(e) = enc.set_bitrate(want_bps) {
+                tracing::warn!("pacer: bitrate change to {want_bps} failed: {e}");
+            }
+        }
+
         controls.sent.fetch_add(1, Ordering::Relaxed);
         match enc.encode_frame(&pcm) {
             Ok(pkt) => {
@@ -198,11 +211,12 @@ pub fn spawn(
     ring: Arc<PcmRing>,
     controls: PacerControls,
     mut enc: OpusEncoder,
+    settings: AudioSettings,
     sink: impl FnMut(&[u8]) -> bool + Send + 'static,
 ) -> std::thread::JoinHandle<PacerStats> {
     std::thread::Builder::new()
         .name("audio-pacer".into())
-        .spawn(move || run(&ring, &controls, &mut enc, sink))
+        .spawn(move || run(&ring, &controls, &mut enc, &settings, sink))
         .expect("spawn pacer thread")
 }
 
@@ -262,7 +276,8 @@ mod tests {
         let times = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
         let sink_times = Arc::clone(&times);
         let enc = OpusEncoder::new(crate::audio::encoder::App::Audio, 96_000).unwrap();
-        let handle = spawn(Arc::clone(&ring), controls.clone(), enc, move |_| {
+        let settings = AudioSettings::new(false, 96);
+        let handle = spawn(Arc::clone(&ring), controls.clone(), enc, settings, move |_| {
             sink_times.lock().unwrap().push(Instant::now());
             true
         });
@@ -294,11 +309,63 @@ mod tests {
         let ctl = controls.clone();
         let ctl2 = controls.clone();
         let enc = OpusEncoder::new(crate::audio::encoder::App::Audio, 0).unwrap();
-        let h = spawn(ring, controls, enc, move |_| !ctl.stopped());
+        let settings = AudioSettings::new(false, 128);
+        let h = spawn(ring, controls, enc, settings, move |_| !ctl.stopped());
         std::thread::sleep(Duration::from_millis(500));
         ctl2.stop();
         let stats = h.join().unwrap();
         assert!(stats.sent >= 10, "paced too few frames: {}", stats.sent);
         assert!(stats.underrun_frames >= 10, "empty ring must count underruns");
+    }
+
+    #[test]
+    fn live_bitrate_change_grows_frames() {
+        // Noise is expensive to encode, so VBR frame sizes track the target.
+        let ring = Arc::new(PcmRing::standard());
+        let controls = PacerControls::new(100);
+        let settings = AudioSettings::new(true, 64);
+        let rc = Arc::clone(&ring);
+        let ctl = controls.clone();
+        let prod = std::thread::spawn(move || {
+            let mut buf = vec![0f32; FRAME_STEREO_SAMPLES];
+            let mut rng: u32 = 0x2545_F491;
+            while !ctl.stopped() {
+                for s in buf.iter_mut() {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *s = 0.3 * ((rng >> 9) as f32 / (1u32 << 23) as f32 - 1.0);
+                }
+                let mut off = 0;
+                while off < buf.len() && !ctl.stopped() {
+                    let n = rc.push(&buf[off..]);
+                    if n == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        off = buf.len();
+                    } else {
+                        off += n;
+                    }
+                }
+            }
+        });
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let sink_sizes = Arc::clone(&sizes);
+        let enc = OpusEncoder::new(crate::audio::encoder::App::Audio, 64_000).unwrap();
+        let h = spawn(Arc::clone(&ring), controls.clone(), enc, settings.clone(), move |pkt| {
+            sink_sizes.lock().unwrap().push(pkt.len());
+            true
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        settings.configure(None, Some(384)); // live quality bump
+        std::thread::sleep(Duration::from_millis(400));
+        controls.stop();
+        let stats = h.join().unwrap();
+        prod.join().unwrap();
+        let sizes = sizes.lock().unwrap();
+        assert!(stats.sent > 25, "too few frames: {}", stats.sent);
+        let mid = sizes.len() / 2;
+        let avg = |v: &[usize]| v.iter().sum::<usize>() as f64 / v.len().max(1) as f64;
+        let before = avg(&sizes[..mid.max(1)]);
+        let after = avg(&sizes[mid..]);
+        println!("live bitrate: before {before:.0} B, after {after:.0} B");
+        assert!(after > before * 1.8, "frame sizes did not grow: {before:.0} -> {after:.0}");
     }
 }

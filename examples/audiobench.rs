@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 use bytes::Bytes;
-use ts6_music_bot::audio::encoder::{App, FRAME_STEREO_SAMPLES, OpusEncoder};
-use ts6_music_bot::audio::source::{self, EncodedFile};
+use quark::audio::encoder::{App, FRAME_STEREO_SAMPLES, OpusEncoder};
+use quark::audio::source::{self, EncodedFile};
 
 fn main() -> Result<()> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");

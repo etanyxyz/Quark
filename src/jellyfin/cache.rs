@@ -49,6 +49,11 @@ impl<V: Clone> TtlCache<V> {
         self.map.len()
     }
 
+    /// Drop every entry whose key starts with `prefix` (after a mutation).
+    pub fn remove_prefix(&mut self, prefix: &str) {
+        self.map.retain(|k, _| !k.starts_with(prefix));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

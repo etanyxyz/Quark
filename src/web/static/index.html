@@ -4,20 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
-<title>TS6 Music Bot</title>
+<title>Quark</title>
 <link rel="manifest" href="/assets/manifest.webmanifest">
 <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
 <link rel="apple-touch-icon" href="/assets/icon.svg">
 <link rel="stylesheet" href="/assets/style.css">
-<script src="/assets/htmx.min.js" defer></script>
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="#/queue" aria-label="TS6 Music Bot">
+  <a class="brand" href="#/queue" aria-label="Quark">
     <img src="/assets/icon.svg" alt="" width="26" height="26">
-    <span>TS6 Music</span>
+    <span>Quark</span>
   </a>
   <span id="conn-pill" class="pill off" role="status">…</span>
+  <button id="btn-keys" class="ghost small keys-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
 </header>
 
 <nav id="tabs" role="tablist" aria-label="Sections">
@@ -34,19 +34,23 @@
         <input id="search-input" type="search" placeholder="Search artists, albums or tracks…" aria-label="Search">
       </form>
       <div class="lib-head">
-        <button id="lib-back" class="ghost small" hidden>← Back</button>
+        <button id="lib-back" class="ghost small" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>Back</button>
         <h1 id="lib-title" class="lib-title">Library</h1>
         <div id="lib-tabs" class="seg" role="tablist">
           <button class="seg-b active" data-kind="artists" role="tab">Artists</button>
           <button class="seg-b" data-kind="albums" role="tab">Albums</button>
           <button class="seg-b" data-kind="playlists" role="tab">Playlists</button>
+          <button class="seg-b" data-kind="recent" role="tab">Recent</button>
+        </div>
+        <button id="pl-new" class="small" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>New playlist</button>
+        <div id="lib-view" class="seg" role="group" aria-label="Layout">
+          <button class="seg-b" data-viewmode="tiles" title="Tile view" aria-label="Tile view"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg></button>
+          <button class="seg-b" data-viewmode="list" title="List view" aria-label="List view"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
         </div>
       </div>
-      <div id="lib-body" aria-live="polite"></div>
-      <div id="lib-pager" class="pager">
-        <button id="pg-prev" class="ghost" aria-label="Previous page">←</button>
-        <span id="pg-num">1</span>
-        <button id="pg-next" class="ghost" aria-label="Next page">→</button>
+      <div class="lib-wrap">
+        <div id="lib-body" aria-live="polite"></div>
+        <nav id="az-rail" class="az-rail" aria-label="Jump to letter" hidden></nav>
       </div>
     </section>
 
@@ -58,16 +62,36 @@
           <p class="big"><span id="st-conn" class="dot-pill">…</span></p>
           <p class="muted">Channel presence: <span id="st-presence">…</span></p>
           <div class="row wrap">
-            <button hx-post="/api/bot/connect" hx-input-json="{}">Connect now</button>
-            <button hx-post="/api/bot/disconnect" hx-input-json="{}">Disconnect</button>
-            <button class="ghost" hx-post="/api/bot/auto" hx-input-json="{}">Auto</button>
+            <button id="bot-connect">Connect now</button>
+            <button id="bot-disconnect">Disconnect</button>
+            <button id="bot-auto" class="ghost">Auto</button>
           </div>
           <p class="muted">Mode override: <b id="st-override">auto</b></p>
         </div>
         <div class="card">
           <h2>Stream</h2>
           <p id="st-state" class="big">…</p>
-          <p class="muted">Codec <b id="st-codec">…</b> · <b id="st-bitrate">…</b> kbps</p>
+          <p class="muted">Codec <b id="st-codec">…</b> · <b id="st-bitrate">…</b> kbps
+            <span id="st-whisper-tag" class="mini-tag" hidden>whisper</span></p>
+          <div class="audio-set">
+            <label class="set-row">
+              <input id="set-whisper" type="checkbox">
+              <span>Whisper mode</span>
+            </label>
+            <label class="set-row">
+              <span>Quality</span>
+              <select id="set-quality" aria-label="Codec quality">
+                <option value="64">64 kbps</option>
+                <option value="96">96 kbps</option>
+                <option value="128">128 kbps</option>
+                <option value="192">192 kbps</option>
+                <option value="256">256 kbps</option>
+                <option value="384">384 kbps</option>
+                <option value="510">510 kbps (max)</option>
+              </select>
+            </label>
+            <p id="set-hint" class="muted small"></p>
+          </div>
           <p class="muted">Pacer: <span id="st-frames">0</span> frames · <span id="st-underruns">0</span> underruns</p>
         </div>
         <div class="card">
@@ -76,7 +100,7 @@
           <p><a id="st-url" class="mono" href="/">…</a></p>
           <p class="muted">Sign in with the one-time link from <code>!weblogin</code> in TeamSpeak.</p>
           <div class="row wrap">
-            <button hx-post="/logout" hx-input-json="{}" class="ghost">Log out</button>
+            <button id="btn-logout" class="ghost">Log out</button>
           </div>
         </div>
         <div class="card">
@@ -91,7 +115,7 @@
     <div class="queue-head">
       <h2>Up next</h2>
       <span id="q-summary" class="muted"></span>
-      <button id="clear-queue" class="ghost danger small" hx-post="/api/queue/clear" hx-input-json="{}" hidden>Clear</button>
+      <button id="clear-queue" class="ghost danger small" hidden>Clear</button>
     </div>
     <ol id="queue-list" class="qlist"></ol>
     <p id="queue-empty" class="muted">Queue is empty — pick something from the Library.</p>
@@ -113,15 +137,15 @@
       <span id="np-dur" class="time">0:00</span>
     </div>
     <div class="controls">
-      <button title="Previous (←)" hx-post="/api/player/prev" hx-input-json="{}" aria-label="Previous">&#9198;</button>
-      <button id="btn-play" title="Play/pause (space)" class="primary" aria-label="Play or pause">&#9654;</button>
-      <button title="Next (N)" hx-post="/api/player/next" hx-input-json="{}" aria-label="Next">&#9197;</button>
-      <button title="Stop" hx-post="/api/player/stop" hx-input-json="{}" class="ghost" aria-label="Stop">&#9209;</button>
+      <button id="btn-prev" title="Previous (P)" aria-label="Previous"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5.5v13a.7.7 0 0 1-1.1.6L8 12.6a.7.7 0 0 1 0-1.2l9.9-6.5a.7.7 0 0 1 1.1.6z" fill="currentColor" stroke="none"/><rect x="4" y="5" width="2.4" height="14" rx="1.2" fill="currentColor" stroke="none"/></svg></button>
+      <button id="btn-play" title="Play/pause (Space)" class="primary" aria-label="Play"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6.5 4.5 20 12 6.5 19.5" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
+      <button id="btn-next" title="Next (N)" aria-label="Next"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5v13a.7.7 0 0 0 1.1.6l9.9-6.5a.7.7 0 0 0 0-1.2L6.1 4.9a.7.7 0 0 0-1.1.6z" fill="currentColor" stroke="none"/><rect x="17.6" y="5" width="2.4" height="14" rx="1.2" fill="currentColor" stroke="none"/></svg></button>
+      <button id="btn-stop" title="Stop" class="ghost" aria-label="Stop"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="currentColor" stroke="none"/></svg></button>
     </div>
   </div>
   <div class="np-right">
-    <button id="btn-shuffle" class="tog" title="Shuffle" aria-pressed="false">⇄</button>
-    <button id="btn-repeat" class="tog" title="Repeat" aria-pressed="false">↻</button>
+    <button id="btn-shuffle" class="tog" title="Shuffle" aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg></button>
+    <button id="btn-repeat" class="tog" title="Repeat" aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg></button>
     <label class="vol"><span>vol</span><input id="volume" type="range" min="0" max="100" value="60" aria-label="Volume"></label>
   </div>
 </footer>
@@ -129,7 +153,7 @@
 <div id="player-sheet" hidden>
   <div class="sheet-backdrop"></div>
   <div class="sheet">
-    <button id="sheet-close" class="sheet-close ghost" aria-label="Close">▾</button>
+    <button id="sheet-close" class="sheet-close ghost" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
     <img id="sh-cover" alt="" src="" hidden>
     <div id="sh-ph" class="ph big"></div>
     <h2 id="sh-title">Nothing playing</h2>
@@ -138,12 +162,23 @@
       <input id="sh-seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
       <span id="sh-dur" class="time">0:00</span></div>
     <div class="controls sheet-controls">
-      <button id="sh-prev" aria-label="Previous">&#9198;</button>
-      <button id="sh-play" class="primary" aria-label="Play or pause">&#9654;</button>
-      <button id="sh-next" aria-label="Next">&#9197;</button>
-      <button id="sh-stop" class="ghost" aria-label="Stop">&#9209;</button>
+      <button id="sh-prev" aria-label="Previous"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5.5v13a.7.7 0 0 1-1.1.6L8 12.6a.7.7 0 0 1 0-1.2l9.9-6.5a.7.7 0 0 1 1.1.6z" fill="currentColor" stroke="none"/><rect x="4" y="5" width="2.4" height="14" rx="1.2" fill="currentColor" stroke="none"/></svg></button>
+      <button id="sh-play" class="primary" aria-label="Play"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6.5 4.5 20 12 6.5 19.5" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
+      <button id="sh-next" aria-label="Next"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5v13a.7.7 0 0 0 1.1.6l9.9-6.5a.7.7 0 0 0 0-1.2L6.1 4.9a.7.7 0 0 0-1.1.6z" fill="currentColor" stroke="none"/><rect x="17.6" y="5" width="2.4" height="14" rx="1.2" fill="currentColor" stroke="none"/></svg></button>
+      <button id="sh-stop" class="ghost" aria-label="Stop"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="currentColor" stroke="none"/></svg></button>
     </div>
     <label class="vol sheet-vol"><span>vol</span><input id="sh-volume" type="range" min="0" max="100" value="60" aria-label="Volume"></label>
+  </div>
+</div>
+
+<div id="modal" hidden>
+  <div class="modal-backdrop"></div>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <h2 id="modal-title"></h2>
+      <button id="modal-close" class="ghost small" aria-label="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div id="modal-body"></div>
   </div>
 </div>
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable TeamSpeak 6 test server for TS6-Music-Bot development.
+# Disposable TeamSpeak 6 test server for Quark development.
 # Runs the official TS6 Docker image with WebQuery enabled and a fixed API key.
 # Usage: ts-test-server.sh {up|down|status|reset}
 #

@@ -66,6 +66,11 @@ impl OpusEncoder {
         self.app
     }
 
+    /// Current encoder target in bits/s (0 = libopus auto).
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate
+    }
+
     /// Encode one 20 ms frame of interleaved stereo f32 ([-1.0, 1.0]).
     pub fn encode_frame(&mut self, pcm: &[f32]) -> Result<&[u8]> {
         if pcm.len() != FRAME_STEREO_SAMPLES {

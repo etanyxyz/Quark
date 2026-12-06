@@ -2,8 +2,8 @@
 //! cargo run --release --example jfprobe
 
 use anyhow::{Context, Result};
-use ts6_music_bot::config::Config;
-use ts6_music_bot::jellyfin::Jellyfin;
+use quark::config::Config;
+use quark::jellyfin::Jellyfin;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
         match jf.transcode(&t.id, "mp3", 192_000).await {
             Ok(b) => {
                 let parsable =
-                    ts6_music_bot::audio::source::probe_params(&b, Some("mp3")).is_ok();
+                    quark::audio::source::probe_params(&b, Some("mp3")).is_ok();
                 println!(
                     "transcode ok: {} bytes, decodable={parsable}, head={:02x?}",
                     b.len(),

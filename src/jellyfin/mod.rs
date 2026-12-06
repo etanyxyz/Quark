@@ -3,7 +3,9 @@
 //! Auth: API key or username/password → session token (`/Users/AuthenticateByName`,
 //! modern `Authorization: MediaBrowser ...` header — legacy headers are rejected
 //! by Jellyfin 12.x). Requests use connection reuse, a timeout+retry policy and
-//! a small TTL cache for browse results. Only GETs and the login POST are used.
+//! a small TTL cache for browse results. GETs, the login POST and playlist
+//! writes (create/add/remove/rename/delete) are used; writes invalidate the
+//! playlist cache keys so the UI and Jellyfin stay in sync both ways.
 
 pub mod cache;
 pub mod models;
@@ -18,11 +20,11 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use cache::TtlCache;
-use models::{Album, Artist, ItemDto, Playlist, QueryResult, Track};
+use models::{Album, Artist, ItemDto, Playlist, PlaylistEntry, QueryResult, Track};
 
 use crate::config::Config;
 
-const APP_NAME: &str = "TS6 Music Bot";
+const APP_NAME: &str = "Quark";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Browse-result cache lifetime / size (PLAN: "small in-memory cache").
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -246,7 +248,7 @@ impl Jellyfin {
         let v = self
             .get_json(
                 &format!("/Users/{uid}/Items/{id}"),
-                &[("Fields", "MediaSources,PrimaryImageAspectRatio".into())],
+                &[("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into())],
             )
             .await?;
         serde_json::from_value(v).context("decoding jellyfin item")
@@ -360,7 +362,7 @@ impl Jellyfin {
             ("SortBy", "PlayCount,SortName".into()),
             ("SortOrder", "Descending".into()),
             ("Limit", limit.to_string()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio".into()),
+            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
         ];
         let key = format!("artist_tracks:{artist_id}:{limit}:{uid}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
@@ -376,7 +378,7 @@ impl Jellyfin {
             ("SortBy", "ParentIndexNumber,IndexNumber,SortName".into()),
             ("SortOrder", "Ascending".into()),
             ("Limit", "1000".into()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio".into()),
+            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
         ];
         let key = format!("albumtracks:{uid}:{album_id}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
@@ -384,16 +386,150 @@ impl Jellyfin {
     }
 
     pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        Ok(self
+            .playlist_entries(playlist_id)
+            .await?
+            .into_iter()
+            .map(|e| e.track)
+            .collect())
+    }
+
+    /// Playlist contents with per-entry ids (needed to remove single tracks).
+    pub async fn playlist_entries(&self, playlist_id: &str) -> Result<Vec<PlaylistEntry>> {
         let uid = self.user_id().await.context("jellyfin not authenticated")?;
         let q = vec![
             ("userId", uid.clone()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio".into()),
+            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
         ];
         let key = format!("pltracks:{playlist_id}:{uid}");
         let res = self
             .query(key, &format!("/Playlists/{playlist_id}/Items"), q)
             .await?;
-        Ok(res.items_only(Track::from_dto))
+        Ok(res
+            .items
+            .iter()
+            .map(|dto| PlaylistEntry {
+                track: Track::from_dto(dto),
+                entry_id: dto.playlist_item_id.clone().unwrap_or_else(|| dto.id.clone()),
+            })
+            .collect())
+    }
+
+    // ---------- playlist writes (UI <-> Jellyfin two-way sync) ----------
+
+    /// One write request (POST/DELETE) with a single re-auth on 401.
+    async fn write(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}{}", self.base, path);
+        let mut reauthed = false;
+        loop {
+            let token = self.auth.lock().await.token.clone();
+            let mut req = self
+                .api
+                .request(method.clone(), &url)
+                .header(reqwest::header::AUTHORIZATION, self.auth_header(token.as_deref()))
+                .query(query);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let resp = req.send().await.context("jellyfin write request")?;
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED && !reauthed {
+                reauthed = true;
+                tracing::info!("jellyfin token expired, re-authenticating");
+                self.authenticate().await?;
+                continue;
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                bail!("jellyfin {method} {path} -> HTTP {status}: {}", truncate(&body, 200));
+            }
+            let text = resp.text().await.unwrap_or_default();
+            return Ok(if text.trim().is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(&text).context("parsing jellyfin write response")?
+            });
+        }
+    }
+
+    /// Drop cached playlist listings/contents after a mutation so the UI
+    /// sees its own write (and Jellyfin-side edits) immediately.
+    pub async fn invalidate_playlists(&self) {
+        let mut c = self.cache.lock().await;
+        c.remove_prefix("playlists:");
+        c.remove_prefix("pltracks:");
+    }
+
+    /// Create a playlist in Jellyfin (optionally seeded with track ids).
+    pub async fn create_playlist(&self, name: &str, ids: &[String]) -> Result<String> {
+        let uid = self.user_id().await.context("jellyfin not authenticated")?;
+        let body = serde_json::json!({
+            "Name": name, "Ids": ids, "UserId": uid,
+            "MediaType": "Audio", "IsPublic": false,
+        });
+        let v = self.write(reqwest::Method::POST, "/Playlists", &[], Some(body)).await?;
+        let id = v
+            .pointer("/Id")
+            .and_then(|i| i.as_str())
+            .context("playlist create response has no Id")?
+            .to_owned();
+        self.invalidate_playlists().await;
+        Ok(id)
+    }
+
+    pub async fn playlist_add(&self, playlist_id: &str, ids: &[String]) -> Result<()> {
+        let uid = self.user_id().await.context("jellyfin not authenticated")?;
+        let q = vec![("userId", uid), ("ids", ids.join(","))];
+        self.write(
+            reqwest::Method::POST,
+            &format!("/Playlists/{playlist_id}/Items"),
+            &q,
+            None,
+        )
+        .await?;
+        self.invalidate_playlists().await;
+        Ok(())
+    }
+
+    /// Remove entries. `entry_ids` are `PlaylistItemId`s from playlist_entries
+    /// (Jellyfin 10.9+ removes by entry id, not media item id).
+    pub async fn playlist_remove(&self, playlist_id: &str, entry_ids: &[String]) -> Result<()> {
+        let q = vec![("entryIds", entry_ids.join(","))];
+        self.write(
+            reqwest::Method::DELETE,
+            &format!("/Playlists/{playlist_id}/Items"),
+            &q,
+            None,
+        )
+        .await?;
+        self.invalidate_playlists().await;
+        Ok(())
+    }
+
+    pub async fn playlist_rename(&self, playlist_id: &str, name: &str) -> Result<()> {
+        let body = serde_json::json!({ "Name": name });
+        self.write(
+            reqwest::Method::POST,
+            &format!("/Playlists/{playlist_id}"),
+            &[],
+            Some(body),
+        )
+        .await?;
+        self.invalidate_playlists().await;
+        Ok(())
+    }
+
+    pub async fn playlist_delete(&self, playlist_id: &str) -> Result<()> {
+        self.write(reqwest::Method::DELETE, &format!("/Items/{playlist_id}"), &[], None)
+            .await?;
+        self.invalidate_playlists().await;
+        Ok(())
     }
 
     pub async fn search(&self, term: &str, start: u32, limit: u32) -> Result<Vec<Track>> {
@@ -404,7 +540,7 @@ impl Jellyfin {
             ("Recursive", "true".into()),
             ("StartIndex", start.to_string()),
             ("Limit", limit.to_string()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio".into()),
+            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
         ];
         let key = format!("search:{uid}:{term}:{start}:{limit}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;

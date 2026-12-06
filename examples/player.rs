@@ -21,9 +21,10 @@ use futures::prelude::*;
 use tsclientlib::DisconnectOptions;
 use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
 
-use ts6_music_bot::config::Config;
-use ts6_music_bot::jellyfin::Jellyfin;
-use ts6_music_bot::player::{
+use quark::audio::settings::AudioSettings;
+use quark::config::Config;
+use quark::jellyfin::Jellyfin;
+use quark::player::{
     AudioBackend, BackendThreads, Command, EnqueueMode, JellyfinFetcher, Player, PlayerHandle,
     PlayState, RepeatMode, Snapshot,
 };
@@ -94,10 +95,12 @@ async fn main() -> Result<()> {
 
     // --- pipeline: actor + backend (sink -> channel -> main task -> con) ---
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let settings = AudioSettings::new(false, 128);
     let (backend, threads): (AudioBackend, BackendThreads) =
-        AudioBackend::spawn(128_000, 70, move |pkt| ptx.send(pkt.to_vec()).is_ok())?;
+        AudioBackend::spawn(settings.clone(), 70, move |pkt| ptx.send(pkt.to_vec()).is_ok())?;
     let fetcher = Arc::new(JellyfinFetcher { jf: Arc::new(jf) });
-    let (player, _task): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), 70);
+    let (player, _task): (PlayerHandle, _) =
+        Player::spawn(fetcher, backend.clone(), 70, settings);
 
     // --- script ---
     let script = vec![

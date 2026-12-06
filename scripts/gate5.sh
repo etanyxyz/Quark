@@ -12,7 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 set -a; source .env; set +a
 KEYFILE=.ts-test-server/webquery.key
 QURL=${TS_QUERY_URL:-http://127.0.0.1:10080}
-NICK=${TS_NICKNAME:-TS6 Music Bot}
+NICK=${TS_NICKNAME:-Quark}
 CHAN=${TS_CHANNEL:-Music}
 ADDR=${TS_HOST:-127.0.0.1}:${TS_PORT:-9987}
 BIN=./target/release/examples

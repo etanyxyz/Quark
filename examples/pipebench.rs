@@ -7,9 +7,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::Result;
-use ts6_music_bot::audio::source;
-use ts6_music_bot::config::Config;
-use ts6_music_bot::jellyfin::Jellyfin;
+use quark::audio::source;
+use quark::config::Config;
+use quark::jellyfin::Jellyfin;
 
 #[tokio::main]
 async fn main() -> Result<()> {

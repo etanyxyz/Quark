@@ -16,7 +16,7 @@ GLOG=/tmp/g6.$RUN.log
 KEYFILE=.ts-test-server/webquery.key
 QURL=${TS_QUERY_URL:-http://127.0.0.1:10080}
 GATECHAN=${TS_TEST_GATE_CHAN:-GateQ5}
-NICK=${TS_NICKNAME:-TS6 Music Bot}
+NICK=${TS_NICKNAME:-Quark}
 T1=e7cb6af9a61a217f7bb656c761ebf9ea   # Put On Your Old Brown Shoes (184 MB)
 T2=15da727495a325356cb5c60bbf22bfc1   # It's Raining Again (186 MB)
 
@@ -70,7 +70,7 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 -d "password=definitely-wrong
 [ "$code" = "401" ] && ok "wrong password rejected" || bad "wrong password -> $code"
 code=$(curl -s -c "$JAR" -o /dev/null -w '%{http_code}' -m 8 --data-urlencode "password=$WEB_PASSWORD" "$BASE/login")
 [ "$code" = "303" ] && ok "login sets redirect" || bad "login -> $code"
-[ -s "$JAR" ] && grep -q ts6session "$JAR" && ok "session cookie stored" || bad "no cookie in jar"
+[ -s "$JAR" ] && grep -q quarksession "$JAR" && ok "session cookie stored" || bad "no cookie in jar"
 # form-encoded body must survive percent-decoding of special chars:
 st=$(state); echo "$st" | jq -e '.version and .connection' >/dev/null \
 	&& ok "authenticated /api/status" || bad "status with cookie: ${st:0:120}"

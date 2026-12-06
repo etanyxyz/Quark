@@ -17,6 +17,9 @@ pub struct ItemDto {
     pub name: Option<String>,
     #[serde(default)]
     pub artists: Vec<String>,
+    /// Artist id+name pairs (Jellyfin `ArtistItems`), parallel to `artists`.
+    #[serde(default)]
+    pub artist_items: Vec<NameIdDto>,
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
@@ -41,6 +44,17 @@ pub struct ItemDto {
     pub production_year: Option<i64>,
     #[serde(default)]
     pub child_count: Option<u64>,
+    /// Entry id inside a playlist (removal works on entries, not item ids).
+    #[serde(default)]
+    pub playlist_item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NameIdDto {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,7 +94,11 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artists: Vec<String>,
+    /// Artist item ids, parallel to `artists` (for library deep links).
+    pub artist_ids: Vec<String>,
     pub album: Option<String>,
+    /// Album item id (for library deep links).
+    pub album_id: Option<String>,
     pub duration: Duration,
     /// Item whose Primary image should be used as cover art (the track itself
     /// or, more commonly, its album).
@@ -106,6 +124,14 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub item_count: Option<u64>,
+}
+
+/// A track inside a playlist plus its entry id. Jellyfin removes playlist
+/// entries by `PlaylistItemId` (entryIds), not by the media item id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistEntry {
+    pub track: Track,
+    pub entry_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,7 +180,9 @@ impl Track {
             id: item.id.clone(),
             title: item.name.clone().unwrap_or_default(),
             artists: item.artists.clone(),
+            artist_ids: item.artist_items.iter().map(|a| a.id.clone()).collect(),
             album: item.album.clone(),
+            album_id: item.album_id.clone(),
             duration: ticks_to_duration(item.run_time_ticks),
             cover_item_id: cover_of(item),
             normalization_gain: item.normalization_gain,

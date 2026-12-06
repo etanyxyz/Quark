@@ -60,6 +60,9 @@ pub struct Config {
     pub audio_bitrate_bps: u32,
     /// Stereo music codec (TS "Opus Music") instead of mono Opus Voice.
     pub music_codec: bool,
+    /// Send as channel whispers: bypasses TS6's 500-byte normal-voice cap
+    /// and unlocks bitrates up to 510 kbps on stock servers.
+    pub audio_whisper: bool,
     pub presence_mode: PresenceMode,
 
     // Paths
@@ -96,7 +99,7 @@ impl Config {
             },
             _ => ChannelTarget::Name("Music".into()),
         };
-        let ts_nickname = optional("TS_NICKNAME").unwrap_or_else(|| "TS6 Music Bot".into());
+        let ts_nickname = optional("TS_NICKNAME").unwrap_or_else(|| "Quark".into());
         let ts_identity_path = PathBuf::from(
             optional("TS_IDENTITY_PATH").unwrap_or_else(|| "data/identity.json".into()),
         );
@@ -130,6 +133,10 @@ impl Config {
         let music_codec = optional("AUDIO_CODEC")
             .map(|v| !v.eq_ignore_ascii_case("voice"))
             .unwrap_or(true);
+        // Whisper mode (research/REPORT.md): TS6 allows 9000-byte whisper
+        // packets vs 500 for normal voice — the route to >128 kbps on stock
+        // servers. Off by default; also switchable live in the web UI.
+        let audio_whisper = parse_bool_or("AUDIO_WHISPER", false)?;
         let presence_mode = match optional("PRESENCE_MODE").as_deref() {
             Some("connected") => PresenceMode::Connected,
             _ => PresenceMode::Query,
@@ -163,6 +170,7 @@ impl Config {
             max_static_mb,
             audio_bitrate_bps,
             music_codec,
+            audio_whisper,
             presence_mode,
             data_dir,
         })
@@ -196,7 +204,7 @@ impl Config {
         };
         format!(
             "jellyfin={} auth={} | ts={}:{} {chan} nick=\"{}\" query={} | web={} | \
-             grace={}s resume={} vol={} cap={}MB presence={:?} audio={}kbps/{}",
+             grace={}s resume={} vol={} cap={}MB presence={:?} audio={}kbps/{} whisper={}",
             self.jellyfin_url,
             auth_kind(self.jellyfin_api_key.as_deref(), self.jellyfin_username.as_deref()),
             self.ts_host,
@@ -211,6 +219,7 @@ impl Config {
             self.presence_mode,
             self.audio_bitrate_bps / 1000,
             if self.music_codec { "music" } else { "voice" },
+            yes_no(self.audio_whisper),
         )
     }
 }

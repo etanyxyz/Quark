@@ -19,6 +19,7 @@ use bytes::Bytes;
 use crate::audio::encoder::{App, OpusEncoder};
 use crate::audio::pacer::{self, PacerControls};
 use crate::audio::ring::PcmRing;
+use crate::audio::settings::AudioSettings;
 use crate::audio::source::{self, EncodedFile};
 use crate::player::queue::EntryId;
 
@@ -105,16 +106,17 @@ impl AudioBackend {
     }
 
     /// Spawns the pacer (Opus packets to `sink`; returning false aborts it,
-    /// e.g. the TS connection died) and the job manager.
+    /// e.g. the TS connection died) and the job manager. `settings` carries
+    /// the initial bitrate and live codec-quality changes.
     pub fn spawn(
-        bitrate_bps: u32,
+        settings: AudioSettings,
         initial_volume: u32,
         sink: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> anyhow::Result<(AudioBackend, BackendThreads)> {
         let ring = Arc::new(PcmRing::standard());
         let controls = PacerControls::new(initial_volume);
-        let enc = OpusEncoder::new(App::Audio, bitrate_bps)?;
-        let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, sink);
+        let enc = OpusEncoder::new(App::Audio, settings.bitrate_kbps() * 1000)?;
+        let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, settings, sink);
 
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
@@ -475,7 +477,7 @@ mod tests {
     fn backend() -> (AudioBackend, BackendThreads, Arc<Mutex<u32>>) {
         let count = Arc::new(Mutex::new(0u32));
         let c2 = Arc::clone(&count);
-        let (b, t) = AudioBackend::spawn(0, 100, move |_pkt| {
+        let (b, t) = AudioBackend::spawn(AudioSettings::new(false, 128), 100, move |_pkt| {
             *c2.lock().unwrap() += 1;
             true
         })

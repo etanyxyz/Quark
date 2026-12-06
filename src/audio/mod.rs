@@ -9,4 +9,5 @@ pub mod encoder;
 pub mod pacer;
 pub mod resample;
 pub mod ring;
+pub mod settings;
 pub mod source;

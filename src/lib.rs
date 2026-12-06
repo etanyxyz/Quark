@@ -1,4 +1,4 @@
-//! TS6 Music Bot library: configuration and the Jellyfin client.
+//! Quark library: configuration and the Jellyfin client.
 //! (Binary entry point in `main.rs`; integration tests link against this.)
 
 pub mod config;

@@ -29,7 +29,9 @@ pub(crate) fn track_val(t: &Track) -> Value {
         "id": t.id,
         "title": t.title,
         "artists": t.artists,
+        "artist_ids": t.artist_ids,
         "album": t.album,
+        "album_id": t.album_id,
         "duration": t.duration.as_secs_f64(),
         "cover": t.cover_item_id,
         "container": t.container,
@@ -72,6 +74,8 @@ pub(crate) fn state_json(s: &Snapshot) -> Value {
             Presence::Occupied => "occupied",
         },
         "error": s.last_error,
+        "whisper": s.whisper,
+        "bitrate_kbps": s.bitrate_kbps,
     })
 }
 
@@ -187,6 +191,28 @@ pub(crate) async fn player_mode(
     ok_state(&st)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AudioBody {
+    whisper: Option<bool>,
+    bitrate_kbps: Option<u32>,
+}
+
+/// Live audio output settings: whisper mode + codec quality (kbps).
+/// Safety clamps apply in the player: whisper off caps the bitrate at 128.
+pub(crate) async fn player_audio(
+    State(st): State<WebState>,
+    Json(body): Json<AudioBody>,
+) -> Response {
+    if let Some(b) = body.bitrate_kbps
+        && !(crate::audio::settings::MIN_KBPS..=crate::audio::settings::MAX_WHISPER_KBPS)
+            .contains(&b)
+    {
+        return err(StatusCode::BAD_REQUEST, "bitrate_kbps is 6..=510");
+    }
+    cmd(&st, Command::AudioSettings { whisper: body.whisper, bitrate_kbps: body.bitrate_kbps })
+        .await
+}
+
 // ---------- queue ----------
 
 pub(crate) async fn queue(State(st): State<WebState>) -> Response {
@@ -259,6 +285,10 @@ pub(crate) async fn queue_clear(State(st): State<WebState>) -> Response {
 pub(crate) struct PageQ {
     #[serde(default)]
     page: Option<u32>,
+    /// Items per page; the UI fetches whole libraries in one request
+    /// (small libraries: single scrollable screen + client-side A-Z jump).
+    #[serde(default)]
+    limit: Option<u32>,
 }
 
 pub(crate) async fn library_list(
@@ -266,20 +296,21 @@ pub(crate) async fn library_list(
     Path(kind): Path<String>,
     Query(q): Query<PageQ>,
 ) -> Response {
-    let start = q.page.unwrap_or(0).saturating_sub(1) * 30;
+    let limit = q.limit.unwrap_or(30).clamp(1, 10_000);
+    let start = q.page.unwrap_or(0).saturating_sub(1) * limit;
     let out: Result<Value, anyhow::Error> = match kind.as_str() {
         "artists" => {
-            let rows = st.jf.artists(start, 30, None).await;
+            let rows = st.jf.artists(start, limit, None).await;
             rows.map(|r| json!({ "items": r.into_iter().map(|a| json!({
                 "id": a.id, "name": a.name, "cover": a.cover_item_id
             })).collect::<Vec<_>>() }))
         }
         "albums" => {
-            let rows = st.jf.albums(start, 30, None).await;
+            let rows = st.jf.albums(start, limit, None).await;
             rows.map(|r| json!({ "items": r.into_iter().map(|a| album_val(&a)).collect::<Vec<_>>() }))
         }
         "playlists" => {
-            let rows = st.jf.playlists(start, 30).await;
+            let rows = st.jf.playlists(start, limit).await;
             rows.map(|r| json!({ "items": r.into_iter().map(|p| json!({"id": p.id, "name": p.name, "count": p.item_count})).collect::<Vec<_>>() }))
         }
         other => return err(StatusCode::NOT_FOUND, format!("unknown library kind {other}")),
@@ -401,20 +432,134 @@ pub(crate) async fn library_tracks(
     State(st): State<WebState>,
     Path((kind, id)): Path<(String, String)>,
 ) -> Response {
-    let out = match kind.as_str() {
-        "albums" => st.jf.album_tracks(&id).await,
-        "playlists" => st.jf.playlist_tracks(&id).await,
-        other => {
-            return err(StatusCode::NOT_FOUND, format!("no tracks for {other}"));
-        }
-    };
-    match out {
-        Ok(tracks) => Json(json!({
-            "items": tracks.iter().map(track_val).collect::<Vec<_>>()
-        }))
-        .into_response(),
+    match kind.as_str() {
+        "albums" => match st.jf.album_tracks(&id).await {
+            Ok(tracks) => Json(json!({
+                "items": tracks.iter().map(track_val).collect::<Vec<_>>()
+            }))
+            .into_response(),
+            Err(e) => internal(e),
+        },
+        "playlists" => match st.jf.playlist_entries(&id).await {
+            Ok(entries) => Json(json!({
+                "items": entries.iter().map(|e| {
+                    let mut v = track_val(&e.track);
+                    v["entry_id"] = json!(e.entry_id);
+                    v
+                }).collect::<Vec<_>>()
+            }))
+            .into_response(),
+            Err(e) => internal(e),
+        },
+        other => err(StatusCode::NOT_FOUND, format!("no tracks for {other}")),
+    }
+}
+
+// ---------- playlists: writes go straight to Jellyfin (two-way sync) ----------
+
+#[derive(Deserialize)]
+pub(crate) struct PlaylistCreate {
+    name: String,
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+pub(crate) async fn playlists_create(
+    State(st): State<WebState>,
+    Json(body): Json<PlaylistCreate>,
+) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return err(StatusCode::BAD_REQUEST, "name must be 1..=200 characters");
+    }
+    if body.ids.len() > 1000 {
+        return err(StatusCode::BAD_REQUEST, "too many ids");
+    }
+    match st.jf.create_playlist(name, &body.ids).await {
+        Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id, "name": name }))).into_response(),
         Err(e) => internal(e),
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct IdsBody {
+    ids: Vec<String>,
+}
+
+pub(crate) async fn playlist_add(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(body): Json<IdsBody>,
+) -> Response {
+    if body.ids.is_empty() || body.ids.len() > 1000 {
+        return err(StatusCode::BAD_REQUEST, "ids[] must be 1..=1000");
+    }
+    match st.jf.playlist_add(&id, &body.ids).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EntryIdsBody {
+    entry_ids: Vec<String>,
+}
+
+pub(crate) async fn playlist_remove(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(body): Json<EntryIdsBody>,
+) -> Response {
+    if body.entry_ids.is_empty() || body.entry_ids.len() > 1000 {
+        return err(StatusCode::BAD_REQUEST, "entry_ids[] must be 1..=1000");
+    }
+    match st.jf.playlist_remove(&id, &body.entry_ids).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RenameBody {
+    name: String,
+}
+
+pub(crate) async fn playlist_rename(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return err(StatusCode::BAD_REQUEST, "name must be 1..=200 characters");
+    }
+    match st.jf.playlist_rename(&id, name).await {
+        Ok(()) => Json(json!({ "ok": true, "name": name })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+pub(crate) async fn playlist_delete(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+) -> Response {
+    match st.jf.playlist_delete(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+// ---------- recently played ----------
+
+pub(crate) async fn history(State(st): State<WebState>) -> Response {
+    let s = st.player.snapshot();
+    Json(json!({
+        "items": s.history.iter().map(|h| json!({
+            "track": track_val(&h.track),
+            "at": h.at,
+        })).collect::<Vec<_>>()
+    }))
+    .into_response()
 }
 
 pub(crate) async fn cover(
@@ -448,12 +593,14 @@ pub(crate) async fn status(State(st): State<WebState>) -> Response {
     let mut v = state_json(&s);
     v["version"] = json!(st.version);
     let (sent, underruns, bytes) = st.backend.stats();
+    let (whisper, kbps) = st.settings.snapshot();
     v["audio"] = json!({
         "frames_sent": sent,
         "underrun_frames": underruns,
         "bytes_sent": bytes,
         "codec": st.codec,
-        "bitrate_kbps": st.bitrate_kbps,
+        "bitrate_kbps": kbps,
+        "whisper": whisper,
     });
     v["web_url"] = json!(st.public_url);
     v["override"] = json!(match st.sup.override_state() {

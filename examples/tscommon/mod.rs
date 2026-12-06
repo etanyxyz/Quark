@@ -34,6 +34,12 @@ pub struct Args {
     pub bitrate: u32,
     /// Seek offset before playback (pitchtest).
     pub start: f64,
+    /// CBR instead of VBR (bitratesweep).
+    pub vbr: bool,
+    /// "music" (OpusMusic, default) or "voice" (OpusVoice) (bitratesweep).
+    pub codec: String,
+    /// Send as channel-whisper to this channel id (bitratesweep).
+    pub whisper: Option<u64>,
 }
 
 impl Args {
@@ -58,6 +64,9 @@ impl Args {
             rate: 48_000,
             bitrate: 128_000,
             start: 0.0,
+            vbr: true,
+            codec: "music".into(),
+            whisper: None,
         };
         while let Some(k) = argv.next() {
             let mut v = || {
@@ -79,6 +88,10 @@ impl Args {
                 "--rate" => out.rate = v()?.parse()?,
                 "--bitrate" => out.bitrate = v()?.parse()?,
                 "--start" => out.start = v()?.parse()?,
+                "--vbr" => out.vbr = true,
+                "--cbr" => out.vbr = false,
+                "--codec" => out.codec = v()?,
+                "--whisper" => out.whisper = Some(v()?.parse()?),
                 other => anyhow::bail!("unknown option {other}"),
             }
         }

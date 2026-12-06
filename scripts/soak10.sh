@@ -79,7 +79,7 @@ done
 
 api POST '{}' /api/player/stop >/dev/null
 pkill -x webbot 2>/dev/null
-sleep 3
+for i in $(seq 1 15); do grep -q "WEB-clean-shutdown" "$SLOG" && break; sleep 1; done
 
 FIRST_RSS=$(awk -F, '$1==1 {print $2}' "$CSV")
 LAST_RSS=$(awk -F, 'NF>=7 && $1 ~ /^[0-9]+$/ {r=$2} END{print r}' "$CSV")

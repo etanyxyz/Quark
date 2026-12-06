@@ -8,7 +8,7 @@ set -a; source .env; set +a
 KEYFILE=.ts-test-server/webquery.key
 QURL=${TS_QUERY_URL:-http://127.0.0.1:10080}
 GATECHAN=${TS_TEST_GATE_CHAN:-GateQ5}
-NICK=${TS_NICKNAME:-TS6 Music Bot}
+NICK=${TS_NICKNAME:-Quark}
 ADDR=${TS_HOST:-127.0.0.1}:${TS_PORT:-9987}
 BASE="http://127.0.0.1:${WEB_BIND##*:}"
 BIN=./target/release/examples

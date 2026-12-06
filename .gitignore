@@ -6,3 +6,4 @@ AGENT.md
 *.log
 /.ts-test-server
 scripts/sync.sh
+/.ts-sweep/

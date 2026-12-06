@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn row_filter_excludes_bot_nick_and_other_channels() {
-        let wq = WebQuery::new("http://127.0.0.1:10080", "k").with_bot_nick("TS6 Music Bot");
+        let wq = WebQuery::new("http://127.0.0.1:10080", "k").with_bot_nick("Quark");
         let row = |nick: &str, ctype: &str, cid: &str, dbid: &str| -> Value {
             serde_json::json!({
                 "client_nickname": nick, "client_type": ctype,
@@ -478,7 +478,7 @@ mod tests {
         // Other channel excluded (the outsider problem).
         assert!(!wq.row_is_human(&row("etany", "0", "1", "9"), &excl, Some(2)));
         // Bot by nick, and by dbid even under a ghost's stale name.
-        assert!(!wq.row_is_human(&row("TS6 Music Bot", "0", "2", "42"), &excl, Some(2)));
+        assert!(!wq.row_is_human(&row("Quark", "0", "2", "42"), &excl, Some(2)));
         assert!(!wq.row_is_human(&row("TimeToBeMean", "0", "2", "42"), &excl, Some(2)));
         // Query clients never count.
         assert!(!wq.row_is_human(&row("serveradmin", "1", "2", "1"), &excl, Some(2)));

@@ -10,7 +10,7 @@ set -a; source .env; set +a
 KEYFILE=.ts-test-server/webquery.key
 QURL=${TS_QUERY_URL:-http://127.0.0.1:10080}
 GATECHAN=${TS_TEST_GATE_CHAN:-GateQ5}
-NICK=${TS_NICKNAME:-TS6 Music Bot}
+NICK=${TS_NICKNAME:-Quark}
 ADDR=${TS_HOST:-127.0.0.1}:${TS_PORT:-9987}
 BASE="http://127.0.0.1:${WEB_BIND##*:}"
 BIN=./target/release/examples
@@ -49,7 +49,7 @@ for ch in Music "$GATECHAN"; do
 	wq "channelcreate?channel_name=$ch&channel_flag_permanent=1&pid=1" >/dev/null 2>&1 || true
 done
 
-env RUST_LOG="info,ts6_music_bot=debug" TS_CHANNEL=$GATECHAN IDLE_GRACE_SECS=8 "$BIN/webbot" >"$WLOG" 2>&1 </dev/null &
+env RUST_LOG="info,quark=debug" TS_CHANNEL=$GATECHAN IDLE_GRACE_SECS=8 "$BIN/webbot" >"$WLOG" 2>&1 </dev/null &
 if ! timeout 40 bash -c "until curl -s -o /dev/null -m 2 $BASE/login; do sleep 1; done"; then
 	bad "webbot never listened"; tail -5 "$WLOG"; cleanup; exit 1
 fi

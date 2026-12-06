@@ -16,12 +16,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 
-use ts6_music_bot::config::{Config, PresenceMode};
-use ts6_music_bot::jellyfin::Jellyfin;
-use ts6_music_bot::player::{
+use quark::audio::settings::AudioSettings;
+use quark::config::{Config, PresenceMode};
+use quark::jellyfin::Jellyfin;
+use quark::player::{
     AudioBackend, BackendThreads, Command, JellyfinFetcher, PlayState, Player, PlayerHandle,
 };
-use ts6_music_bot::ts::{SupervisorOpts, WebQuery, spawn_presence, spawn_supervisor};
+use quark::ts::{SupervisorOpts, WebQuery, spawn_presence, spawn_supervisor};
 
 use tscommon::load_or_create_identity;
 
@@ -90,8 +91,9 @@ async fn main() -> Result<()> {
     let link_up = Arc::new(AtomicBool::new(false));
     let l2 = Arc::clone(&link_up);
     let vol = cfg.default_volume as u32;
+    let settings = AudioSettings::new(cfg.audio_whisper, cfg.audio_bitrate_bps / 1000);
     let (backend, threads): (AudioBackend, BackendThreads) =
-        AudioBackend::spawn(cfg.audio_bitrate_bps, vol, move |pkt| {
+        AudioBackend::spawn(settings.clone(), vol, move |pkt| {
             // Drop while the link is down; keep the pacer alive.
             if l2.load(Ordering::Relaxed) {
                 let _ = ptx.send(pkt.to_vec());
@@ -99,7 +101,8 @@ async fn main() -> Result<()> {
             true
         })?;
     let fetcher = Arc::new(JellyfinFetcher { jf: Arc::clone(&jf) });
-    let (player, _ptask): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), vol);
+    let (player, _ptask): (PlayerHandle, _) =
+        Player::spawn(fetcher, backend.clone(), vol, settings.clone());
 
     // --- presence + supervisor ---
     let (own_tx, own_rx) = watch::channel::<Option<u64>>(None);
@@ -120,11 +123,11 @@ async fn main() -> Result<()> {
                 Duration::from_secs(5),
                 own_rx,
                 match &cfg.ts_channel {
-                    ts6_music_bot::config::ChannelTarget::Name(n) => {
-                        ts6_music_bot::ts::ChannelSel::Name(n.clone())
+                    quark::config::ChannelTarget::Name(n) => {
+                        quark::ts::ChannelSel::Name(n.clone())
                     }
-                    ts6_music_bot::config::ChannelTarget::Id(i) => {
-                        ts6_music_bot::ts::ChannelSel::Cid(*i as u64)
+                    quark::config::ChannelTarget::Id(i) => {
+                        quark::ts::ChannelSel::Cid(*i as u64)
                     }
                 },
             );
@@ -143,13 +146,13 @@ async fn main() -> Result<()> {
     // Chat commands (PLAN Phase 7): the worker holds the player + Jellyfin,
     // the supervisor ferries messages/commands over the live connection.
     // --- Phase 11: web SSO codes + public URL for the description ---
-    let codes = std::sync::Arc::new(ts6_music_bot::web::CodeStore::new(Duration::from_secs(300)));
+    let codes = std::sync::Arc::new(quark::web::CodeStore::new(Duration::from_secs(300)));
     let web_url = cfg.public_web_url();
 
     let (chat_ev_tx, chat_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chat_out_tx, chat_out_rx) = tokio::sync::mpsc::unbounded_channel();
-    ts6_music_bot::ts::spawn_chat(
-        ts6_music_bot::ts::ChatCtx::new(
+    quark::ts::spawn_chat(
+        quark::ts::ChatCtx::new(
             player.clone(),
             Arc::clone(&jf),
             chat_wq.clone(),
@@ -161,22 +164,22 @@ async fn main() -> Result<()> {
     );
     // --- Phase 8: restore persisted state (never autoplays) ---
     let state_path = cfg.state_path.clone();
-    match ts6_music_bot::persist::load(&jf, &state_path).await {
+    match quark::persist::load(&jf, &state_path).await {
         Ok(Some(st)) => {
             tracing::info!(
                 "persist: restoring {} track(s), current #{}, pos {:.1}s, was_playing={}",
                 st.queue.len(), st.current, st.position, st.was_playing
             );
-            ts6_music_bot::persist::apply(&player, st)?;
+            quark::persist::apply(&player, st)?;
         }
         Ok(None) => tracing::info!("persist: no saved state to restore"),
         Err(e) => tracing::warn!("persist: load failed: {e:#}"),
     }
-    let _persist = ts6_music_bot::persist::spawn_watcher(player.clone(), state_path.clone());
+    let _persist = quark::persist::spawn_watcher(player.clone(), state_path.clone());
 
     // --- Phase 9: now-playing in TS (description + avatar) ---
     let avatar_on = std::env::var("TS_AVATAR").map(|v| v != "0").unwrap_or(true);
-    ts6_music_bot::ts::nowplaying::spawn(
+    quark::ts::nowplaying::spawn(
         player.clone(),
         Arc::clone(&jf),
         chat_wq.clone(),
@@ -197,13 +200,14 @@ async fn main() -> Result<()> {
             mode: cfg.presence_mode,
             resume_on_return: cfg.resume_on_return,
             music_codec: cfg.music_codec,
+            settings: settings.clone(),
             idle_grace: Duration::from_secs(cfg.idle_grace_secs),
         },
         player.clone(),
         backend.clone(),
         prx,
         own_tx,
-        Some(ts6_music_bot::ts::conn_chat_wiring(chat_ev_tx, chat_out_rx)),
+        Some(quark::ts::conn_chat_wiring(chat_ev_tx, chat_out_rx)),
     );
 
     // --- gate watcher: presence forwarding + snapshot assertions ---
@@ -228,7 +232,7 @@ async fn main() -> Result<()> {
             }
         });
     }
-    let mut prev_conn = ts6_music_bot::player::ConnStatus::Disconnected;
+    let mut prev_conn = quark::player::ConnStatus::Disconnected;
     let mut prev_state = PlayState::Stopped;
     let mut ever_connected = false;
     let mut played = false;
@@ -255,7 +259,7 @@ async fn main() -> Result<()> {
         ticks += 1;
         let s = player.snapshot();
         if ticks % 10 == 0
-            && s.connection == ts6_music_bot::player::ConnStatus::Connected
+            && s.connection == quark::player::ConnStatus::Connected
             && s.state != PlayState::Stopped
         {
             say!(
@@ -264,16 +268,16 @@ async fn main() -> Result<()> {
             );
         }
         if s.connection != prev_conn {
-            link_up.store(s.connection == ts6_music_bot::player::ConnStatus::Connected, Ordering::Relaxed);
+            link_up.store(s.connection == quark::player::ConnStatus::Connected, Ordering::Relaxed);
             say!("GATE-conn {prev_conn:?} -> {:?} t={:?}", s.connection, started.elapsed());
-            if s.connection == ts6_music_bot::player::ConnStatus::Connected {
+            if s.connection == quark::player::ConnStatus::Connected {
                 ever_connected = true;
                 if !played {
                     player.send(Command::Play { tracks: tracks.clone(), start: 0 })?;
                     played = true;
                     say!("GATE-play-sent t={:?}", started.elapsed());
                 }
-            } else if prev_conn == ts6_music_bot::player::ConnStatus::Connected {
+            } else if prev_conn == quark::player::ConnStatus::Connected {
                 say!(
                     "GATE-queue-intact len={} current={:?}",
                     s.queue.len(),
@@ -284,7 +288,7 @@ async fn main() -> Result<()> {
         }
         // Connected-mode pause/resume observation: edge-triggered so every
         // pause/resume cycle in a run gets logged, not just the first.
-        if ever_connected && s.connection == ts6_music_bot::player::ConnStatus::Connected {
+        if ever_connected && s.connection == quark::player::ConnStatus::Connected {
             if s.state == PlayState::Paused && prev_state != PlayState::Paused {
                 say!("GATE-autopaused pos={:?} t={:?}", s.position, started.elapsed());
             }

@@ -161,8 +161,28 @@ async fn main() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(2500)).await;
             continue;
         }
-        if let Some(rest) = step.strip_prefix("pm:") {
-            // "pm:<nick>|<text>" — nicks may contain spaces ("TS6 Music Bot").
+        if let Some(rest) = step.strip_prefix("poke:") {
+            // "poke:<nick>|<message>" — raw clientpoke, like a real client.
+            let (nick, text) = match rest.split_once('|') {
+                Some((n, t)) => (n, t),
+                None => (rest, "poke"),
+            };
+            let Some(id) = find_client(&con, nick) else {
+                say!("CHATTER no-client {nick}");
+                continue;
+            };
+            let mut cmd = OutCommand::new(
+                Direction::C2S,
+                Flags::empty(),
+                PacketType::Command,
+                "clientpoke",
+            );
+            cmd.write_arg("clid", &id.0);
+            cmd.write_arg("msg", &text);
+            con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+            say!("CHATTER poke {nick} (clid={}): {text}", id.0);
+        } else if let Some(rest) = step.strip_prefix("pm:") {
+            // "pm:<nick>|<text>" — nicks may contain spaces ("Quark").
             let (nick, text) = match rest.split_once('|') {
                 Some((n, t)) => (n, t),
                 None => (rest, ""),
@@ -171,10 +191,10 @@ async fn main() -> Result<()> {
                 say!("CHATTER no-client {nick}");
                 continue;
             };
-            ts6_music_bot::ts::chat::send_text(&mut con, text, Some(id.0))?;
+            quark::ts::chat::send_text(&mut con, text, Some(id.0))?;
             say!("CHATTER pm {nick} (clid={}): {text}", id.0);
         } else {
-            ts6_music_bot::ts::chat::send_text(&mut con, step, None)?;
+            quark::ts::chat::send_text(&mut con, step, None)?;
             say!("CHATTER say: {step}");
         }
         if !wait_reply(&mut con, &args.nick, &mut replies).await {

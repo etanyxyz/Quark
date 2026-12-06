@@ -2,8 +2,8 @@
 //! Skips itself when the server is unreachable, per PLAN.md Phase 2.
 
 use anyhow::{Context, Result};
-use ts6_music_bot::config::Config;
-use ts6_music_bot::jellyfin::Jellyfin;
+use quark::config::Config;
+use quark::jellyfin::Jellyfin;
 
 #[tokio::test]
 async fn jellyfin_live() -> Result<()> {

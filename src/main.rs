@@ -1,10 +1,10 @@
-//! TS6 Music Bot — Jellyfin → TeamSpeak 6.
+//! Quark — Jellyfin → TeamSpeak 6.
 //! Phase 0: config + tracing + runtime bootstrap skeleton.
 
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
-use ts6_music_bot::config::Config;
+use quark::config::Config;
 
 fn main() -> Result<()> {
     init_tracing();
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,ts6_music_bot=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,quark=debug"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -34,7 +34,7 @@ fn init_tracing() {
 
 async fn run() -> Result<()> {
     let cfg = Config::from_env()?;
-    tracing::info!("ts6-music-bot starting");
+    tracing::info!("quark starting");
     tracing::info!("config: {}", cfg.describe());
 
     std::fs::create_dir_all(&cfg.data_dir)?;

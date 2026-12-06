@@ -27,6 +27,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
+use crate::audio::settings::AudioSettings;
 use crate::config::Config;
 use crate::jellyfin::Jellyfin;
 use crate::player::{AudioBackend, PlayerHandle, Snapshot};
@@ -46,9 +47,10 @@ pub struct WebState {
     pub codes: Arc<CodeStore>,
     /// Base URL users should open (from config).
     pub public_url: String,
-    /// "music"/"voice" + bitrate for the status page.
+    /// "music"/"voice" for the status page.
     pub codec: &'static str,
-    pub bitrate_kbps: u32,
+    /// Live audio output settings (whisper mode + codec quality).
+    pub settings: AudioSettings,
     pub jf: Arc<Jellyfin>,
     pub version: &'static str,
 }
@@ -111,7 +113,7 @@ async fn auth(State(st): State<WebState>, req: Request, next: Next) -> Response 
     if path == "/login" || path.starts_with("/assets/") || path == "/favicon.ico" {
         return next.run(req).await;
     }
-    let ok = cookie_of(req.headers(), "ts6session")
+    let ok = cookie_of(req.headers(), "quarksession")
         .is_some_and(|c| valid_cookie(&st.secret, st.password.as_bytes(), &c));
     if ok {
         return next.run(req).await;
@@ -135,6 +137,7 @@ pub async fn spawn(
     backend: AudioBackend,
     codes: Arc<CodeStore>,
     public_url: String,
+    settings: AudioSettings,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let mut secret = [0u8; 32];
     use rand::Rng as _;
@@ -149,7 +152,7 @@ pub async fn spawn(
         codes,
         public_url,
         codec: if cfg.music_codec { "music" } else { "voice" },
-        bitrate_kbps: (cfg.audio_bitrate_bps / 1000) as u32,
+        settings,
         version: env!("CARGO_PKG_VERSION"),
     };
     let app = Router::new()
@@ -168,6 +171,7 @@ pub async fn spawn(
         .route("/api/player/seek", post(api::player_seek))
         .route("/api/player/volume", post(api::player_volume))
         .route("/api/player/mode", post(api::player_mode))
+        .route("/api/player/audio", post(api::player_audio))
         .route("/api/bot/{action}", post(api::bot_action))
         .route("/api/library/search", get(api::library_search))
         .route("/api/library/search-all", get(api::library_search_all))
@@ -178,6 +182,17 @@ pub async fn spawn(
             get(api::library_list),
         )
         .route("/api/library/{kind}/{id}/tracks", get(api::library_tracks))
+        .route("/api/playlists", post(api::playlists_create))
+        .route(
+            "/api/playlists/{id}",
+            axum::routing::delete(api::playlist_delete),
+        )
+        .route("/api/playlists/{id}/rename", post(api::playlist_rename))
+        .route(
+            "/api/playlists/{id}/tracks",
+            post(api::playlist_add).delete(api::playlist_remove),
+        )
+        .route("/api/history", get(api::history))
         .route("/api/cover/{id}", get(api::cover))
         .route_layer(middleware::from_fn_with_state(st.clone(), auth))
         .with_state(st);
@@ -196,7 +211,7 @@ fn session_cookie(st: &WebState) -> (axum::http::HeaderName, String) {
     let value = make_cookie_value(&st.secret, Duration::from_secs(30 * 24 * 3600));
     (
         header::SET_COOKIE,
-        format!("ts6session={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
+        format!("quarksession={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
     )
 }
 
@@ -299,7 +314,7 @@ async fn logout(State(st): State<WebState>) -> Response {
     (
         [(
             header::SET_COOKIE,
-            "ts6session=; Path=/; HttpOnly; Max-Age=0",
+            "quarksession=; Path=/; HttpOnly; Max-Age=0",
         )],
         Redirect::to("/login"),
     )

@@ -18,13 +18,13 @@ use anyhow::{Context, Result};
 use futures::prelude::*;
 use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
 
-use ts6_music_bot::audio::encoder::OpusEncoder;
-use ts6_music_bot::audio::pacer::{self, PacerControls};
-use ts6_music_bot::audio::ring::PcmRing;
-use ts6_music_bot::audio::source::{self, EncodedFile};
-use ts6_music_bot::config::Config;
-use ts6_music_bot::jellyfin::Jellyfin;
-use ts6_music_bot::jellyfin::models::Track;
+use quark::audio::encoder::OpusEncoder;
+use quark::audio::pacer::{self, PacerControls};
+use quark::audio::ring::PcmRing;
+use quark::audio::source::{self, EncodedFile};
+use quark::config::Config;
+use quark::jellyfin::Jellyfin;
+use quark::jellyfin::models::Track;
 
 use tscommon::{Args, StreamExt, load_or_create_identity, wait_init};
 
@@ -111,8 +111,9 @@ async fn main() -> Result<()> {
 
     // packets -> main task -> connection
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let enc = OpusEncoder::new(ts6_music_bot::audio::encoder::App::Audio, 128_000)?;
-    let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, move |pkt| {
+    let enc = OpusEncoder::new(quark::audio::encoder::App::Audio, 128_000)?;
+    let settings = quark::audio::settings::AudioSettings::new(false, 128);
+    let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, settings, move |pkt| {
         ptx.send(pkt.to_vec()).is_ok()
     });
 

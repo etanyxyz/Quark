@@ -18,10 +18,10 @@ use anyhow::Result;
 use futures::prelude::*;
 use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
 
-use ts6_music_bot::audio::encoder::{App, OpusEncoder};
-use ts6_music_bot::audio::pacer::{self, PacerControls};
-use ts6_music_bot::audio::ring::PcmRing;
-use ts6_music_bot::audio::source::{self, EncodedFile};
+use quark::audio::encoder::{App, OpusEncoder};
+use quark::audio::pacer::{self, PacerControls};
+use quark::audio::ring::PcmRing;
+use quark::audio::source::{self, EncodedFile};
 
 use tscommon::{Args, StreamExt, load_or_create_identity, wait_init};
 
@@ -90,7 +90,10 @@ async fn main() -> Result<()> {
     let dec_stop = Arc::new(AtomicBool::new(false));
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let enc = OpusEncoder::new(App::Audio, o.bitrate)?;
-    let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, move |pkt| {
+    // whisper=true keeps the requested test bitrate unclamped (the pacer only
+    // reads the bitrate; the whisper flag itself is unused by this example).
+    let settings = quark::audio::settings::AudioSettings::new(true, o.bitrate / 1000);
+    let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, settings, move |pkt| {
         ptx.send(pkt.to_vec()).is_ok()
     });
     let rc = Arc::clone(&ring);
