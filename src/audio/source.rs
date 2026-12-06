@@ -131,14 +131,54 @@ async fn transcode(
     jf: &crate::jellyfin::Jellyfin,
     track: &crate::jellyfin::models::Track,
 ) -> Result<EncodedFile> {
-    let data = jf.transcode(&track.id, "mp3", 320_000).await?;
-    match probe_params(&data, Some("mp3")) {
+    let fmt = "mp3".to_string();
+    let data = jf.transcode(&track.id, &fmt, 320_000).await?;
+    if let Ok(p) = std::env::var("TRANSCODE_DUMP") {
+        std::fs::write(&p, &data).ok();
+        tracing::info!("transcode dumped to {p}");
+    }
+    tracing::debug!(
+        "transcode: {} bytes, head={:02x?}",
+        data.len(),
+        &data[..data.len().min(24)]
+    );
+    match probe_params(&data, Some(&fmt)) {
         Ok(_) => Ok(EncodedFile {
             data,
-            ext: Some("mp3".into()),
+            ext: Some(fmt),
             transcoded: true,
         }),
         Err(e) => Err(anyhow!("transcode for {:?} not decodable: {e}", track.title)),
+    }
+}
+
+/// Skip a leading ID3v2 tag. Jellyfin's MP3 transcodes embed a v2.3 tag with
+/// TXXX frames; symphonia 0.6.1 then demuxes fine but decodes every packet to
+/// an empty buffer (silent playback, no error). Verified fix: strip it.
+fn strip_id3(data: &[u8]) -> &[u8] {
+    if data.len() < 10 || &data[..3] != b"ID3" {
+        return data;
+    }
+    // Size at bytes 6..10: v2.4 ("03" here is the revision; major is data[3])
+    // uses syncsafe integers, v2.2/v2.3 plain big-endian.
+    let major = data[3];
+    let size = if major >= 4 {
+        ((data[6] as usize) << 21)
+            | ((data[7] as usize) << 14)
+            | ((data[8] as usize) << 7)
+            | (data[9] as usize)
+    } else {
+        u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize
+    };
+    let mut skip = 10 + size;
+    if data[5] & 0x10 != 0 {
+        skip += 10;
+    }
+    if skip < data.len() {
+        tracing::debug!("strip_id3: skipping {skip} bytes (v2.{major})");
+        &data[skip..]
+    } else {
+        data
     }
 }
 
@@ -148,6 +188,7 @@ fn with_open<T>(
     ext: Option<&str>,
     f: impl FnOnce(&mut Box<dyn symphonia::core::formats::FormatReader>) -> SourceResult<T>,
 ) -> SourceResult<T> {
+    let data = strip_id3(data);
     let mss = MediaSourceStream::new(Box::new(Cursor::new(data.to_vec())), Default::default());
     let mut hint = Hint::new();
     if let Some(e) = ext {
@@ -185,6 +226,12 @@ pub fn decode_to_emit(
             .clone();
         let rate = params.sample_rate.unwrap_or(48_000);
         let ch = params.channels.as_ref().map_or(2, |c| c.count().max(1));
+        tracing::debug!(
+            "decode: codec={:?} rate={:?} ch={:?}",
+            params.codec,
+            params.sample_rate,
+            params.channels.as_ref().map(|c| c.count())
+        );
         let track_id = track.id;
         let mut decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
@@ -232,6 +279,16 @@ pub fn decode_to_emit(
             match decoder.decode(&packet) {
                 Ok(decoded) => {
                     stats.packets += 1;
+                    if stats.packets <= 3 {
+                        tracing::debug!(
+                            "decode packet {}: frames={} spec_rate={} spec_ch={} spec_empty={}",
+                            stats.packets,
+                            decoded.frames(),
+                            decoded.spec().rate(),
+                            decoded.spec().channels().count(),
+                            decoded.frames() == 0
+                        );
+                    }
                     let nch = decoded.spec().channels().count().max(1);
                     if nch != res.wants_channels() {
                         res = To48Stereo::new(rate, nch);

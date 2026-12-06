@@ -13,7 +13,9 @@ use ts6_music_bot::jellyfin::Jellyfin;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info".into());
+    tracing_subscriber::fmt().with_env_filter(filter).init();
     dotenvy::dotenv().ok();
     let cfg = Config::from_env()?;
     let id = std::env::args().nth(1).expect("usage: pipebench <track_id>");

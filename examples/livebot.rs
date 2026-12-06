@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
     let l2 = Arc::clone(&link_up);
     let vol = cfg.default_volume as u32;
     let (backend, threads): (AudioBackend, BackendThreads) =
-        AudioBackend::spawn(128_000, vol, move |pkt| {
+        AudioBackend::spawn(cfg.audio_bitrate_bps, vol, move |pkt| {
             // Drop while the link is down; keep the pacer alive.
             if l2.load(Ordering::Relaxed) {
                 let _ = ptx.send(pkt.to_vec());
@@ -185,6 +185,7 @@ async fn main() -> Result<()> {
             channel_password: cfg.ts_channel_password.clone(),
             mode: cfg.presence_mode,
             resume_on_return: cfg.resume_on_return,
+            music_codec: cfg.music_codec,
             idle_grace: Duration::from_secs(cfg.idle_grace_secs),
         },
         player.clone(),

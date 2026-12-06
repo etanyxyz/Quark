@@ -118,15 +118,15 @@ impl Config {
         // on servers with slow disk but fast ffmpeg; operators opt in via env.
         let max_static_mb = parse_or("MAX_STATIC_MB", 2048)?;
         let audio_bitrate_bps: u32 = {
-            let kbps: u32 = parse_or("AUDIO_BITRATE_KBPS", 192)?;
+            let kbps: u32 = parse_or("AUDIO_BITRATE_KBPS", 128)?;
             kbps.clamp(6, 510) * 1000
         };
-        // TS6 beta: the server does not forward OpusMusic packets (verified:
-        // listeners receive nothing). Voice stays the default; music is
-        // opt-in for servers that do forward it.
+        // Stereo "Opus Music" (codec 5) is the better default for a music bot
+        // and works on the TS6 beta at <=128 kbps (verified end-to-end).
+        // `AUDIO_CODEC=voice` falls back to mono Opus Voice.
         let music_codec = optional("AUDIO_CODEC")
-            .map(|v| v.eq_ignore_ascii_case("music"))
-            .unwrap_or(false);
+            .map(|v| !v.eq_ignore_ascii_case("voice"))
+            .unwrap_or(true);
         let presence_mode = match optional("PRESENCE_MODE").as_deref() {
             Some("connected") => PresenceMode::Connected,
             _ => PresenceMode::Query,

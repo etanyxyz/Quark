@@ -28,6 +28,12 @@ pub struct Args {
     pub say: Vec<String>,
     /// Wait until this nickname is present before running the script.
     pub wait_bot: Option<String>,
+    /// Synthetic-source sample rate (pitchtest).
+    pub rate: u32,
+    /// Encoder bitrate for synthetic senders (pitchtest).
+    pub bitrate: u32,
+    /// Seek offset before playback (pitchtest).
+    pub start: f64,
 }
 
 impl Args {
@@ -49,6 +55,9 @@ impl Args {
             mute: false,
             say: Vec::new(),
             wait_bot: None,
+            rate: 48_000,
+            bitrate: 128_000,
+            start: 0.0,
         };
         while let Some(k) = argv.next() {
             let mut v = || {
@@ -67,6 +76,9 @@ impl Args {
                 "--mute" => out.mute = true,
                 "--say" => out.say.push(v()?),
                 "--wait-bot" => out.wait_bot = Some(v()?),
+                "--rate" => out.rate = v()?.parse()?,
+                "--bitrate" => out.bitrate = v()?.parse()?,
+                "--start" => out.start = v()?.parse()?,
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
