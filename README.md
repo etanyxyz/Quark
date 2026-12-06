@@ -1,4 +1,4 @@
-# TS6 Music Bot
+# Quark
 
 A single static Rust binary that streams Jellyfin music into TeamSpeak 6:
 presence-driven connection, gapless playback, a web GUI, TS chat commands,
