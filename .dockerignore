@@ -1,0 +1,11 @@
+target
+data
+.env
+.git
+research
+.ts-sweep
+.ts-test-server
+*.log
+PLAN.md
+AGENT.md
+AGENTS.md

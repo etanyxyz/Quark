@@ -1,0 +1,22 @@
+# Quark via Docker Compose. From the repo root:
+#   cp .env.example .env   # fill in Jellyfin + TeamSpeak + WEB_PASSWORD
+#   mkdir -p data
+#   docker compose -f deploy/docker-compose.yml up -d --build
+# Web UI: http://<host>:8080  (WEB_BIND must stay 0.0.0.0:8080 in .env)
+services:
+  quark:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: quark:latest
+    container_name: quark
+    restart: unless-stopped
+    env_file: ../.env
+    ports:
+      - "8080:8080"
+    volumes:
+      - ../data:/data
+    # Lets the bot reach services running on the docker host itself via
+    # host.docker.internal (Jellyfin/TeamSpeak on the same machine).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
