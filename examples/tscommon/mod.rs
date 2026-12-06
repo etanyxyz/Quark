@@ -40,6 +40,8 @@ pub struct Args {
     pub codec: String,
     /// Send as channel-whisper to this channel id (bitratesweep).
     pub whisper: Option<u64>,
+    /// Server password (falls back to TS_SERVER_PASSWORD env).
+    pub password: Option<String>,
 }
 
 impl Args {
@@ -67,6 +69,7 @@ impl Args {
             vbr: true,
             codec: "music".into(),
             whisper: None,
+            password: None,
         };
         while let Some(k) = argv.next() {
             let mut v = || {
@@ -92,6 +95,7 @@ impl Args {
                 "--cbr" => out.vbr = false,
                 "--codec" => out.codec = v()?,
                 "--whisper" => out.whisper = Some(v()?.parse()?),
+                "--password" => out.password = Some(v()?),
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
@@ -122,13 +126,19 @@ pub fn load_or_create_identity(path: &str) -> Result<Identity> {
 
 /// Connect (incl. join request) synchronously; call [`wait_init`] afterwards.
 pub fn connect(args: &Args, id: Identity) -> Result<Connection> {
-    let con = Connection::build(args.address.as_str())
+    let mut b = Connection::build(args.address.as_str())
         .name(args.nick.clone())
         .identity(id)
         .channel(args.channel.clone())
-        .input_muted(args.mute)
-        .connect()?;
-    Ok(con)
+        .input_muted(args.mute);
+    let pw = args
+        .password
+        .clone()
+        .or_else(|| std::env::var("TS_SERVER_PASSWORD").ok());
+    if let Some(p) = pw {
+        b = b.password(p);
+    }
+    Ok(b.connect()?)
 }
 
 /// Like [`connect`] but re-reads the identity from `id_path` and retries a few
