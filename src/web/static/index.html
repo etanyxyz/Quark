@@ -2,94 +2,150 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
 <title>TS6 Music Bot</title>
+<link rel="manifest" href="/assets/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+<link rel="apple-touch-icon" href="/assets/icon.svg">
 <link rel="stylesheet" href="/assets/style.css">
 <script src="/assets/htmx.min.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>TS6 Music Bot</h1>
-  <span id="conn-pill" class="pill off">…</span>
+<header class="topbar">
+  <a class="brand" href="#/queue" aria-label="TS6 Music Bot">
+    <img src="/assets/icon.svg" alt="" width="26" height="26">
+    <span>TS6 Music</span>
+  </a>
+  <span id="conn-pill" class="pill off" role="status">…</span>
 </header>
 
-<main>
-  <nav id="tabs" role="tablist">
-    <button class="tab active" data-view="queue">Queue</button>
-    <button class="tab" data-view="library">Library</button>
-    <button class="tab" data-view="status">Status</button>
-  </nav>
+<nav id="tabs" role="tablist" aria-label="Sections">
+  <button class="tab active" data-view="queue" role="tab">Queue</button>
+  <button class="tab" data-view="library" role="tab">Library</button>
+  <button class="tab" data-view="status" role="tab">Status</button>
+</nav>
 
-  <section id="view-queue" class="view active">
-    <div class="row-head">
-      <span>#</span><span>Title</span><span class="grow"></span><span></span>
+<div class="layout">
+  <main>
+    <section id="view-library" class="view" aria-label="Library">
+      <form id="search-form" class="search" role="search" autocomplete="off">
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="search-input" type="search" placeholder="Search artists, albums or tracks…" aria-label="Search">
+      </form>
+      <div class="lib-head">
+        <button id="lib-back" class="ghost small" hidden>← Back</button>
+        <h1 id="lib-title" class="lib-title">Library</h1>
+        <div id="lib-tabs" class="seg" role="tablist">
+          <button class="seg-b active" data-kind="artists" role="tab">Artists</button>
+          <button class="seg-b" data-kind="albums" role="tab">Albums</button>
+          <button class="seg-b" data-kind="playlists" role="tab">Playlists</button>
+        </div>
+      </div>
+      <div id="lib-body" aria-live="polite"></div>
+      <div id="lib-pager" class="pager">
+        <button id="pg-prev" class="ghost" aria-label="Previous page">←</button>
+        <span id="pg-num">1</span>
+        <button id="pg-next" class="ghost" aria-label="Next page">→</button>
+      </div>
+    </section>
+
+    <section id="view-status" class="view" aria-label="Status">
+      <h1 class="lib-title">Status</h1>
+      <div class="cards">
+        <div class="card">
+          <h2>TeamSpeak</h2>
+          <p class="big"><span id="st-conn" class="dot-pill">…</span></p>
+          <p class="muted">Channel presence: <span id="st-presence">…</span></p>
+          <div class="row wrap">
+            <button hx-post="/api/bot/connect" hx-input-json="{}">Connect now</button>
+            <button hx-post="/api/bot/disconnect" hx-input-json="{}">Disconnect</button>
+            <button class="ghost" hx-post="/api/bot/auto" hx-input-json="{}">Auto</button>
+          </div>
+          <p class="muted">Mode override: <b id="st-override">auto</b></p>
+        </div>
+        <div class="card">
+          <h2>Stream</h2>
+          <p id="st-state" class="big">…</p>
+          <p class="muted">Codec <b id="st-codec">…</b> · <b id="st-bitrate">…</b> kbps</p>
+          <p class="muted">Pacer: <span id="st-frames">0</span> frames · <span id="st-underruns">0</span> underruns</p>
+        </div>
+        <div class="card">
+          <h2>Web access</h2>
+          <p class="muted">Open this address:</p>
+          <p><a id="st-url" class="mono" href="/">…</a></p>
+          <p class="muted">Sign in with the one-time link from <code>!weblogin</code> in TeamSpeak.</p>
+          <div class="row wrap">
+            <button hx-post="/logout" hx-input-json="{}" class="ghost">Log out</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>About</h2>
+          <p class="muted">Version <b id="st-version">…</b></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <section id="view-queue" class="view" aria-label="Queue">
+    <div class="queue-head">
+      <h2>Up next</h2>
+      <span id="q-summary" class="muted"></span>
+      <button id="clear-queue" class="ghost danger small" hx-post="/api/queue/clear" hx-input-json="{}" hidden>Clear</button>
     </div>
-    <ol id="queue-list"></ol>
+    <ol id="queue-list" class="qlist"></ol>
     <p id="queue-empty" class="muted">Queue is empty — pick something from the Library.</p>
-    <button id="clear-queue" class="ghost danger" hx-post="/api/queue/clear" hx-input-json="{}" hidden>Clear queue</button>
   </section>
-
-  <section id="view-library" class="view">
-    <div id="lib-crumbs"><button id="lib-back" class="ghost" hidden>&larr; back</button></div>
-    <div id="lib-tabs" class="seg">
-      <button class="seg-b active" data-kind="albums">Albums</button>
-      <button class="seg-b" data-kind="artists">Artists</button>
-      <button class="seg-b" data-kind="playlists">Playlists</button>
-    </div>
-    <form id="search-form" autocomplete="off">
-      <input id="search-input" type="search" placeholder="search tracks…">
-      <button type="submit">Go</button>
-    </form>
-    <div id="lib-grid" class="grid"></div>
-    <div id="lib-pager">
-      <button id="pg-prev" class="ghost">←</button>
-      <span id="pg-num">1</span>
-      <button id="pg-next" class="ghost">→</button>
-    </div>
-  </section>
-
-  <section id="view-status" class="view">
-    <table class="kv">
-      <tr><th>TeamSpeak</th><td><span id="st-conn">…</span></td></tr>
-      <tr><th>Presence</th><td><span id="st-presence">…</span></td></tr>
-      <tr><th>Playback</th><td><span id="st-state">…</span></td></tr>
-      <tr><th>Mode override</th><td><span id="st-override">auto</span></td></tr>
-      <tr><th>Bot version</th><td><span id="st-version">…</span></td></tr>
-    </table>
-    <div class="btnrow">
-      <button hx-post="/api/bot/connect" hx-input-json="{}">Connect now</button>
-      <button hx-post="/api/bot/disconnect" hx-input-json="{}">Disconnect</button>
-      <button hx-post="/api/bot/auto" hx-input-json="{}">Auto</button>
-    </div>
-    <div class="btnrow">
-      <button hx-post="/logout" hx-input-json="{}" class="ghost">Log out</button>
-    </div>
-  </section>
-</main>
+</div>
 
 <footer id="nowplaying">
-  <img id="np-cover" alt="" src="" hidden>
-  <div id="np-meta">
+  <div id="np-open" class="np-main" role="button" tabindex="0" aria-label="Open player">
+    <div class="np-art-wrap"><img id="np-cover" alt="" src="" hidden><div id="np-ph" class="ph"></div></div>
     <div class="np-lines">
-      <span id="np-title" class="np-title">Nothing playing</span>
-      <span id="np-sub" class="np-sub"></span>
+      <b id="np-title">Nothing playing</b>
+      <span id="np-sub" class="muted"></span>
     </div>
+  </div>
+  <div id="np-center">
     <div class="seekrow">
       <span id="np-cur" class="time">0:00</span>
-      <input id="seek" type="range" min="0" max="100" value="0" step="0.1">
+      <input id="seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
       <span id="np-dur" class="time">0:00</span>
     </div>
+    <div class="controls">
+      <button title="Previous (←)" hx-post="/api/player/prev" hx-input-json="{}" aria-label="Previous">&#9198;</button>
+      <button id="btn-play" title="Play/pause (space)" class="primary" aria-label="Play or pause">&#9654;</button>
+      <button title="Next (N)" hx-post="/api/player/next" hx-input-json="{}" aria-label="Next">&#9197;</button>
+      <button title="Stop" hx-post="/api/player/stop" hx-input-json="{}" class="ghost" aria-label="Stop">&#9209;</button>
+    </div>
   </div>
-  <div id="np-controls">
-    <button title="previous"  hx-post="/api/player/prev"  hx-input-json="{}">&#9198;</button>
-    <button id="btn-play" title="play/pause">&#9199;</button>
-    <button title="next"     hx-post="/api/player/next"  hx-input-json="{}">&#9197;</button>
-    <button title="stop"     hx-post="/api/player/stop"  hx-input-json="{}">&#9209;</button>
-    <label class="vol">vol<input id="volume" type="range" min="0" max="100" value="60"></label>
-    <button id="btn-shuffle" class="tog" title="shuffle">⇄</button>
-    <button id="btn-repeat" class="tog" title="repeat">↻</button>
+  <div class="np-right">
+    <button id="btn-shuffle" class="tog" title="Shuffle" aria-pressed="false">⇄</button>
+    <button id="btn-repeat" class="tog" title="Repeat" aria-pressed="false">↻</button>
+    <label class="vol"><span>vol</span><input id="volume" type="range" min="0" max="100" value="60" aria-label="Volume"></label>
   </div>
 </footer>
+
+<div id="player-sheet" hidden>
+  <div class="sheet-backdrop"></div>
+  <div class="sheet">
+    <button id="sheet-close" class="sheet-close ghost" aria-label="Close">▾</button>
+    <img id="sh-cover" alt="" src="" hidden>
+    <div id="sh-ph" class="ph big"></div>
+    <h2 id="sh-title">Nothing playing</h2>
+    <p id="sh-sub" class="muted"></p>
+    <div class="seekrow"><span id="sh-cur" class="time">0:00</span>
+      <input id="sh-seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
+      <span id="sh-dur" class="time">0:00</span></div>
+    <div class="controls sheet-controls">
+      <button id="sh-prev" aria-label="Previous">&#9198;</button>
+      <button id="sh-play" class="primary" aria-label="Play or pause">&#9654;</button>
+      <button id="sh-next" aria-label="Next">&#9197;</button>
+      <button id="sh-stop" class="ghost" aria-label="Stop">&#9209;</button>
+    </div>
+    <label class="vol sheet-vol"><span>vol</span><input id="sh-volume" type="range" min="0" max="100" value="60" aria-label="Volume"></label>
+  </div>
+</div>
 
 <div id="toast" hidden></div>
 <script src="/assets/app.js"></script>

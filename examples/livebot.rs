@@ -142,10 +142,20 @@ async fn main() -> Result<()> {
     )?;
     // Chat commands (PLAN Phase 7): the worker holds the player + Jellyfin,
     // the supervisor ferries messages/commands over the live connection.
+    // --- Phase 11: web SSO codes + public URL for the description ---
+    let codes = std::sync::Arc::new(ts6_music_bot::web::CodeStore::new(Duration::from_secs(300)));
+    let web_url = cfg.public_web_url();
+
     let (chat_ev_tx, chat_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chat_out_tx, chat_out_rx) = tokio::sync::mpsc::unbounded_channel();
     ts6_music_bot::ts::spawn_chat(
-        ts6_music_bot::ts::ChatCtx::new(player.clone(), Arc::clone(&jf), chat_wq.clone()),
+        ts6_music_bot::ts::ChatCtx::new(
+            player.clone(),
+            Arc::clone(&jf),
+            chat_wq.clone(),
+            Some(std::sync::Arc::clone(&codes)),
+            Some(web_url.clone()),
+        ),
         chat_ev_rx,
         chat_out_tx.clone(),
     );
@@ -171,6 +181,7 @@ async fn main() -> Result<()> {
         Arc::clone(&jf),
         chat_wq.clone(),
         cfg.ts_nickname.clone(),
+        Some(web_url.clone()),
         avatar_on.then(|| chat_out_tx.clone()),
     );
 

@@ -24,7 +24,7 @@ const RATE_LIMIT: Duration = Duration::from_secs(6);
 /// Avatar edge in pixels (small enough for TS, big enough to recognise).
 const AVATAR_PX: u32 = 256;
 
-fn description_for(s: &Snapshot) -> String {
+fn description_for(s: &Snapshot, web_url: Option<&str>) -> String {
     match &s.current {
         Some(e) => {
             let artists = e.track.artists.join(", ");
@@ -33,9 +33,14 @@ fn description_for(s: &Snapshot) -> String {
             } else {
                 format!("♪ {artists} – {}", e.track.title)
             };
+            let mut text = text;
+            if let Some(url) = web_url {
+                text.push_str(" · ");
+                text.push_str(url);
+            }
             text.chars().take(200).collect()
         }
-        None => String::new(),
+        None => web_url.map(|u| u.to_string()).unwrap_or_default(),
     }
 }
 
@@ -50,6 +55,7 @@ pub struct NowPlaying {
     jf: Arc<Jellyfin>,
     wq: Option<Arc<WebQuery>>,
     nick: String,
+    web_url: Option<String>,
     reply_tx: Option<mpsc::UnboundedSender<ChatReply>>,
     last_track: Option<String>,
     last_cover: Option<String>,
@@ -62,12 +68,14 @@ impl NowPlaying {
         jf: Arc<Jellyfin>,
         wq: Option<Arc<WebQuery>>,
         nick: String,
+        web_url: Option<String>,
         reply_tx: Option<mpsc::UnboundedSender<ChatReply>>,
     ) -> Self {
         Self {
             jf,
             wq,
             nick,
+            web_url,
             reply_tx,
             last_track: None,
             last_cover: None,
@@ -108,7 +116,7 @@ impl NowPlaying {
 
         // Baseline: description through WebQuery.
         if let Some(wq) = &self.wq {
-            let text = description_for(s);
+            let text = description_for(s, self.web_url.as_deref());
             match wq.client_by_nick(&self.nick).await {
                 Ok(Some(clid)) => {
                     if let Err(e) = wq.set_description(clid, &text).await {
@@ -150,6 +158,7 @@ pub fn spawn(
     jf: Arc<Jellyfin>,
     wq: Option<Arc<WebQuery>>,
     nick: String,
+    web_url: Option<String>,
     reply_tx: Option<mpsc::UnboundedSender<ChatReply>>,
 ) -> tokio::task::JoinHandle<()> {
     tracing::info!(
@@ -157,7 +166,7 @@ pub fn spawn(
         wq.is_some(),
         reply_tx.is_some()
     );
-    let mut np = NowPlaying::new(jf, wq, nick, reply_tx);
+    let mut np = NowPlaying::new(jf, wq, nick, web_url, reply_tx);
     let mut rx = player.subscribe();
     tokio::spawn(async move {
         loop {

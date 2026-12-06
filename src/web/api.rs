@@ -270,7 +270,9 @@ pub(crate) async fn library_list(
     let out: Result<Value, anyhow::Error> = match kind.as_str() {
         "artists" => {
             let rows = st.jf.artists(start, 30, None).await;
-            rows.map(|r| json!({ "items": r.into_iter().map(|a| json!({"id": a.id, "name": a.name})).collect::<Vec<_>>() }))
+            rows.map(|r| json!({ "items": r.into_iter().map(|a| json!({
+                "id": a.id, "name": a.name, "cover": a.cover_item_id
+            })).collect::<Vec<_>>() }))
         }
         "albums" => {
             let rows = st.jf.albums(start, 30, None).await;
@@ -295,6 +297,7 @@ fn album_val(a: &crate::jellyfin::models::Album) -> Value {
         "artists": a.artists,
         "cover": a.cover_item_id,
         "count": a.track_count,
+        "year": a.year,
     })
 }
 
@@ -313,6 +316,84 @@ pub(crate) async fn library_search(
         }))
         .into_response(),
         Err(e) => internal(e),
+    }
+}
+
+/// Artist page: metadata + albums + top tracks.
+pub(crate) async fn library_artist(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+) -> Response {
+    let artist = st.jf.artist(&id).await;
+    let albums = st.jf.artist_albums(&id).await;
+    let tracks = st.jf.artist_tracks(&id, 20).await;
+    match (artist, albums, tracks) {
+        (Ok(a), Ok(albums), Ok(tracks)) => Json(json!({
+            "artist": { "id": a.id, "name": a.name, "cover": a.cover_item_id },
+            "albums": albums.iter().map(album_val).collect::<Vec<_>>(),
+            "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        (a, b, c) => {
+            let e = a.err().or(b.err()).or(c.err()).unwrap_or_else(|| anyhow::anyhow!("artist load"));
+            internal(e)
+        }
+    }
+}
+
+/// Album page: metadata (year/count/cover) + tracks.
+pub(crate) async fn library_album(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+) -> Response {
+    let album = st.jf.album(&id).await;
+    let tracks = st.jf.album_tracks(&id).await;
+    match (album, tracks) {
+        (Ok(a), Ok(tracks)) => {
+            let total: f64 = tracks.iter().map(|t| t.duration.as_secs_f64()).sum();
+            Json(json!({
+                "album": {
+                    "id": a.id, "title": a.title, "artists": a.artists,
+                    "cover": a.cover_item_id, "year": a.year,
+                    "count": a.track_count.unwrap_or(tracks.len() as u64),
+                    "duration": total,
+                },
+                "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
+        (a, t) => {
+            let e = a.err().or(t.err()).unwrap_or_else(|| anyhow::anyhow!("album load"));
+            internal(e)
+        }
+    }
+}
+
+/// Grouped search across artists, albums and tracks.
+pub(crate) async fn library_search_all(
+    State(st): State<WebState>,
+    Query(q): Query<SearchQ>,
+) -> Response {
+    let term = q.q.trim();
+    if term.is_empty() {
+        return Json(json!({ "artists": [], "albums": [], "tracks": [] })).into_response();
+    }
+    let artists = st.jf.artists(0, 12, Some(term)).await;
+    let albums = st.jf.albums(0, 24, Some(term)).await;
+    let tracks = st.jf.search(term, 0, 50).await;
+    match (artists, albums, tracks) {
+        (Ok(artists), Ok(albums), Ok(tracks)) => Json(json!({
+            "artists": artists.iter().map(|a| json!({
+                "id": a.id, "name": a.name, "cover": a.cover_item_id
+            })).collect::<Vec<_>>(),
+            "albums": albums.iter().map(album_val).collect::<Vec<_>>(),
+            "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        (a, b, c) => {
+            let e = a.err().or(b.err()).or(c.err()).unwrap_or_else(|| anyhow::anyhow!("search"));
+            internal(e)
+        }
     }
 }
 
@@ -371,7 +452,10 @@ pub(crate) async fn status(State(st): State<WebState>) -> Response {
         "frames_sent": sent,
         "underrun_frames": underruns,
         "bytes_sent": bytes,
+        "codec": st.codec,
+        "bitrate_kbps": st.bitrate_kbps,
     });
+    v["web_url"] = json!(st.public_url);
     v["override"] = json!(match st.sup.override_state() {
         None => "auto",
         Some(true) => "connected",

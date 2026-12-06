@@ -68,6 +68,7 @@ pub enum Cmd<'a> {
     Repeat(Option<&'a str>),
     Clear,
     Summon,
+    WebLogin,
     Help,
 }
 
@@ -100,13 +101,14 @@ pub fn parse(text: &str) -> Option<Cmd<'_>> {
         "repeat" | "rep" => Cmd::Repeat(arg),
         "clear" => Cmd::Clear,
         "summon" | "come" => Cmd::Summon,
+        "weblogin" | "login" => Cmd::WebLogin,
         "help" | "h" | "commands" => Cmd::Help,
         _ => return None,
     })
 }
 
 const HELP: &str = "!play <q|n> !search <q> !queue !next !prev !pause !resume !stop \
-!np !vol [0-100] !shuffle [on|off] !repeat [off|one|all] !clear !summon !help";
+!np !vol [0-100] !shuffle [on|off] !repeat [off|one|all] !clear !summon !weblogin !help";
 
 fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
@@ -192,13 +194,23 @@ pub struct ChatCtx {
     pub jf: Arc<Jellyfin>,
     /// Query access (query mode): used to resolve `!summon` targets.
     pub wq: Option<Arc<WebQuery>>,
+    /// One-time web login codes (Phase 11 SSO).
+    pub codes: Option<Arc<crate::web::CodeStore>>,
+    /// Public web UI base URL.
+    pub web_url: Option<String>,
     /// Last `!search` results per invoker client id.
     searches: HashMap<u16, Vec<Track>>,
 }
 
 impl ChatCtx {
-    pub fn new(player: PlayerHandle, jf: Arc<Jellyfin>, wq: Option<Arc<WebQuery>>) -> Self {
-        Self { player, jf, wq, searches: HashMap::new() }
+    pub fn new(
+        player: PlayerHandle,
+        jf: Arc<Jellyfin>,
+        wq: Option<Arc<WebQuery>>,
+        codes: Option<Arc<crate::web::CodeStore>>,
+        web_url: Option<String>,
+    ) -> Self {
+        Self { player, jf, wq, codes, web_url, searches: HashMap::new() }
     }
 
     fn reply(text: impl Into<String>, ev: &ChatEvent) -> ChatReply {
@@ -266,6 +278,17 @@ impl ChatCtx {
                 Ok(()) => vec![Self::reply("Queue cleared.", ev)],
                 Err(e) => vec![Self::reply(format!("error: {e}"), ev)],
             },
+            Cmd::WebLogin => {
+                // Always private: the code must not land in channel chat.
+                let text = match (&self.codes, &self.web_url) {
+                    (Some(codes), Some(url)) => format!(
+                        "Web login (5 min, one use): {url}/login?code={}",
+                        codes.issue()
+                    ),
+                    _ => "web login is not configured on this bot".to_string(),
+                };
+                vec![ChatReply::Say { to: Some(ev.invoker_id), text: truncate(&text) }]
+            }
             Cmd::Summon => {
                 let channel = match &self.wq {
                     Some(wq) => wq.client_channel(ev.invoker_id).await.ok().flatten(),

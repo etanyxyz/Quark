@@ -5,7 +5,10 @@
 //! `/login` and `/assets/*` requires a valid session cookie.
 
 mod api;
+mod login_codes;
 mod pages;
+
+pub use login_codes::CodeStore;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -39,6 +42,13 @@ pub struct WebState {
     pub player: PlayerHandle,
     pub sup: SupervisorHandle,
     pub backend: AudioBackend,
+    /// One-time web login codes (issued by the `!weblogin` chat command).
+    pub codes: Arc<CodeStore>,
+    /// Base URL users should open (from config).
+    pub public_url: String,
+    /// "music"/"voice" + bitrate for the status page.
+    pub codec: &'static str,
+    pub bitrate_kbps: u32,
     pub jf: Arc<Jellyfin>,
     pub version: &'static str,
 }
@@ -123,6 +133,8 @@ pub async fn spawn(
     sup: SupervisorHandle,
     jf: Arc<Jellyfin>,
     backend: AudioBackend,
+    codes: Arc<CodeStore>,
+    public_url: String,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let mut secret = [0u8; 32];
     use rand::Rng as _;
@@ -134,11 +146,15 @@ pub async fn spawn(
         sup,
         backend,
         jf,
+        codes,
+        public_url,
+        codec: if cfg.music_codec { "music" } else { "voice" },
+        bitrate_kbps: (cfg.audio_bitrate_bps / 1000) as u32,
         version: env!("CARGO_PKG_VERSION"),
     };
     let app = Router::new()
         .route("/", get(pages::index))
-        .route("/login", get(pages::login).post(login_post))
+        .route("/login", get(login_get).post(login_post))
         .route("/logout", post(logout))
         .route("/assets/{file}", get(pages::asset))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
@@ -154,6 +170,9 @@ pub async fn spawn(
         .route("/api/player/mode", post(api::player_mode))
         .route("/api/bot/{action}", post(api::bot_action))
         .route("/api/library/search", get(api::library_search))
+        .route("/api/library/search-all", get(api::library_search_all))
+        .route("/api/library/artists/{id}", get(api::library_artist))
+        .route("/api/library/albums/{id}", get(api::library_album))
         .route(
             "/api/library/{kind}",
             get(api::library_list),
@@ -173,40 +192,65 @@ pub async fn spawn(
     }))
 }
 
+fn session_cookie(st: &WebState) -> (axum::http::HeaderName, String) {
+    let value = make_cookie_value(&st.secret, Duration::from_secs(30 * 24 * 3600));
+    (
+        header::SET_COOKIE,
+        format!("ts6session={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
+    )
+}
+
+async fn login_get(
+    State(st): State<WebState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(code) = q.get("code") else {
+        return pages::login().await.into_response();
+    };
+    if st.codes.redeem(code) {
+        tracing::info!("web: one-time login code redeemed");
+        return ([session_cookie(&st)], Redirect::to("/")).into_response();
+    }
+    tracing::warn!("web: invalid or expired login code");
+    pages::login_failed_msg("that code is invalid or expired").into_response()
+}
+
 async fn login_post(
     State(st): State<WebState>,
     headers: HeaderMap,
     body: String,
 ) -> Result<Response, StatusCode> {
     // Accept either a form post or raw JSON; pull the password field.
-    let given = extract_password(&headers, &body).ok_or(StatusCode::BAD_REQUEST)?;
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let field = |name: &str| -> Option<String> {
+        if is_json {
+            let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+            v.get(name)?.as_str().map(str::to_owned)
+        } else {
+            form_field(&body, name)
+        }
+    };
+    // One-time code from `!weblogin` takes precedence over the password.
+    if let Some(code) = field("code").filter(|c| !c.trim().is_empty()) {
+        if st.codes.redeem(&code) {
+            return Ok(([session_cookie(&st)], Redirect::to("/")).into_response());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        return Ok(pages::login_failed_msg("that code is invalid or expired"));
+    }
+    let Some(given) = field("password") else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
     let ok: bool = ConstantTimeEq::ct_eq(given.as_bytes(), st.password.as_bytes()).into();
     if !ok {
         // Small delay makes brute force on a LAN box unpleasant.
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Ok(pages::login_failed());
     }
-    let value = make_cookie_value(&st.secret, Duration::from_secs(30 * 24 * 3600));
-    Ok((
-        [(
-            header::SET_COOKIE,
-            format!("ts6session={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
-        )],
-        Redirect::to("/"),
-    )
-        .into_response())
-}
-
-fn extract_password(headers: &HeaderMap, body: &str) -> Option<String> {
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/json"));
-    if is_json {
-        let v: serde_json::Value = serde_json::from_str(body).ok()?;
-        return v.get("password")?.as_str().map(str::to_owned);
-    }
-    form_field(body, "password")
+    Ok(([session_cookie(&st)], Redirect::to("/")).into_response())
 }
 
 /// Minimal urlencoded form field lookup (no extra dependency).

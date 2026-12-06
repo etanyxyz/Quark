@@ -93,27 +93,54 @@ What the bot does to get as close as it can:
 
 - **Direct play**: originals are fetched and decoded locally (no Jellyfin
   transcode) unless the container is unsupported or `MAX_STATIC_MB` forces it.
-- **Bitrate**: the Opus encoder target is `AUDIO_BITRATE_KBPS` (default 192).
-  On the TS6 beta the channel codec quality 10 caps Opus Voice at **192 kbps**:
-  verified end-to-end that 128 and 192 reach listeners, while 320 is
-  **silently dropped** (packets sent, nothing received). libopus VBR averages
-  ~80% of the target. If your server allows more, raise it; if audio goes
-  silent, lower it or raise the channel's codec quality.
-- **Stereo**: TS has an "Opus Music" codec (stereo, codec 4). `AUDIO_CODEC=music`
-  enables it, but the TS6 6.0.0-beta14 server does **not forward** codec-4
-  packets to listeners (verified: 0 packets received, even after setting the
-  channel to `channel_codec=5, channel_codec_quality=10` via WebQuery), so the
-  default remains mono Opus Voice. On a server that forwards it (e.g. a stable
-  TS3 server, unverified here) stereo works without further changes.
+  Jellyfin MP3 transcodes carry an ID3v2 tag that symphonia 0.6.1 fails to
+  decode (silent); the bot strips it before demuxing.
+- **Pitch verified**: a synthetic 440 Hz tone through the whole pipeline
+  (48 kHz, 44.1 kHz and 96 kHz sources) is measured at 440 Hz by the probe
+  client, with equal decoded durations — no resampling/rate skew. (`examples/pitchtest.rs`)
+- **Stereo**: `AUDIO_CODEC=music` (default) uses TS's "Opus Music" codec
+  (codec 5, stereo 48 kHz). Verified end-to-end on the TS6 beta: 399–400 of
+  400 packets received per 10 s, 20 ms gaps, clean 440 Hz tone at 64k and
+  128k. This is the same approach the working TS6 bot Roadie uses (codec 5,
+  default 64 kbps).
+- **Bitrate**: `AUDIO_BITRATE_KBPS` (default **128**). The TS6 beta has a
+  packet-size limit around 128 kbps: at 192 kbps the server silently drops
+  ~6 % of voice packets (measured: 375/400, 40 ms gaps), and real clients
+  conceal the gaps with Opus PLC — the audio drags and sounds slower. Never
+  exceed 128 kbps on this server build; libopus VBR averages ~80 % of the
+  target.
 
 ## Web GUI and chat reference
 
-The GUI is a single page on `WEB_BIND`:
-**Queue** (drag rows to reorder, play-now, remove), **Library**
-(albums/artists/playlists, search, track play/queue), **Status** (connection,
-presence, manual connect/disconnect/auto), and an always-visible now-playing
-bar (cover, seek, prev/play-pause/next/stop, volume, shuffle, repeat).
-State updates arrive over SSE; the browser never polls.
+A single page on `WEB_BIND`, artwork-driven and mobile-first:
+
+- **Now playing bar** (always visible): cover, title/artist/album, seek, transport,
+  volume, shuffle/repeat. Tap it (or the mobile layout) for a full-screen player
+  sheet with large art and controls.
+- **Queue**: album thumbnails per row, drag-and-drop plus ↑/↓ buttons (touch),
+  play-now / remove, current track highlighted with an equalizer, track count and
+  total time, clear. On desktop the queue lives in a persistent right rail.
+- **Library**: artist grid **with artist images** (Jellyfin), album grid with
+  covers/year, playlists. One search box searches **artists, albums and tracks**
+  and shows grouped results. Album pages have a cover-derived hero gradient with
+  year, song count, total duration, Play/Queue-all and a numbered track list;
+  artist pages show a hero, popular tracks and their albums; playlists get the
+  same page treatment.
+- **Status**: connection + presence, stream codec/bitrate and pacer stats, the
+  web address, bot version, manual connect/disconnect/auto, logout.
+- Installable (PWA manifest + icon). State updates arrive over SSE; the browser
+  never polls. Keyboard: Space toggles, ←/→ seek ±10 s, N next.
+
+### Signing in from TeamSpeak (SSO)
+
+Send `!weblogin` to the bot in TS. It privately replies with a one-time link:
+`http://<host>:<port>/login?code=XXXX-XXXX` (5 minutes, single use). Opening it
+signs you in; the code can also be typed on the login page. The password login
+remains as a fallback. The bot's TS client description shows the web address next
+to the now-playing line, so people can find the UI.
+
+`WEB_PUBLIC_URL` overrides the address shown (e.g. behind a reverse proxy); by
+default it is derived from `WEB_BIND` using the machine's primary IPv4.
 
 TS chat (channel or private; replies are rate limited to one per 1.2 s):
 
@@ -160,8 +187,8 @@ Copy `.env.example`-style values into `.env` (never commit it):
 | `RESUME_ON_RETURN` | resume playback after a reconnect |
 | `DEFAULT_VOLUME` | initial volume 0–100 |
 | `MAX_STATIC_MB` | fetch originals below this size, transcode above (default 2048 = effectively off) |
-| `AUDIO_BITRATE_KBPS` | Opus encoder target, 6–510 (default **192** = max the TS6 beta accepts for Opus Voice) |
-| `AUDIO_CODEC` | `voice` (default, mono Opus Voice) or `music` (stereo Opus Music — server must forward codec 4; the TS6 beta drops it, verified) |
+| `AUDIO_BITRATE_KBPS` | Opus encoder target, 6–510 (default **128**). The TS6 beta drops packets above ~128 kbps packet size — higher values cause gaps/PLC-stretched ("slow") audio |
+| `AUDIO_CODEC` | `music` (default, stereo Opus Music, codec 5) or `voice` (mono Opus Voice, codec 4) |
 | `WEB_BIND`, `WEB_PASSWORD` | web GUI bind address and password |
 | `STATE_PATH` | persistence file (default `data/state.json`) |
 | `TS_AVATAR` | `0` disables avatar cover art |

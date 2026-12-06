@@ -277,6 +277,11 @@ impl Jellyfin {
         let uid = self.user_id().await.context("jellyfin not authenticated")?;
         let mut q = vec![
             ("userId", uid.clone()),
+            ("IncludeItemTypes", "MusicArtist".into()),
+            ("Recursive", "true".into()),
+            ("SortBy", "SortName".into()),
+            ("SortOrder", "Ascending".into()),
+            ("Fields", "PrimaryImageAspectRatio".into()),
             ("StartIndex", start.to_string()),
             ("Limit", limit.to_string()),
         ];
@@ -284,7 +289,7 @@ impl Jellyfin {
             q.push(("SearchTerm", s.to_owned()));
         }
         let key = format!("artists:{uid}:{start}:{limit}:{}", search.unwrap_or(""));
-        let res = self.query(key, "/Artists", q).await?;
+        let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
         Ok(res.items_only(Artist::from_dto))
     }
 
@@ -303,6 +308,63 @@ impl Jellyfin {
         let key = format!("playlists:{uid}:{start}:{limit}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
         Ok(res.items_only(Playlist::from_dto))
+    }
+
+    /// One album's metadata (year, song count, cover).
+    pub async fn album(&self, album_id: &str) -> Result<crate::jellyfin::models::Album> {
+        let uid = self.user_id().await.context("jellyfin not authenticated")?;
+        let q = vec![
+            ("userId", uid.clone()),
+            ("Fields", "ItemCounts,PrimaryImageAspectRatio".into()),
+        ];
+        let v = self.get_json(&format!("/Items/{album_id}"), &q).await?;
+        let dto: crate::jellyfin::models::ItemDto = serde_json::from_value(v)?;
+        Ok(crate::jellyfin::models::Album::from_dto(&dto))
+    }
+
+    /// One artist's metadata (name, image).
+    pub async fn artist(&self, artist_id: &str) -> Result<crate::jellyfin::models::Artist> {
+        let uid = self.user_id().await.context("jellyfin not authenticated")?;
+        let q = vec![("userId", uid)];
+        let v = self.get_json(&format!("/Items/{artist_id}"), &q).await?;
+        let dto: crate::jellyfin::models::ItemDto = serde_json::from_value(v)?;
+        Ok(crate::jellyfin::models::Artist::from_dto(&dto))
+    }
+
+    /// Albums where this artist is the album artist.
+    pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<crate::jellyfin::models::Album>> {
+        let uid = self.user_id().await.context("jellyfin not authenticated")?;
+        let q = vec![
+            ("userId", uid.clone()),
+            ("IncludeItemTypes", "MusicAlbum".into()),
+            ("Recursive", "true".into()),
+            ("AlbumArtistIds", artist_id.to_owned()),
+            ("SortBy", "ProductionYear,SortName".into()),
+            ("SortOrder", "Ascending".into()),
+            ("Limit", "200".into()),
+            ("Fields", "ItemCounts,PrimaryImageAspectRatio".into()),
+        ];
+        let key = format!("artist_albums:{artist_id}:{uid}");
+        let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
+        Ok(res.items_only(crate::jellyfin::models::Album::from_dto))
+    }
+
+    /// An artist's most played tracks.
+    pub async fn artist_tracks(&self, artist_id: &str, limit: u32) -> Result<Vec<Track>> {
+        let uid = self.user_id().await.context("jellyfin not authenticated")?;
+        let q = vec![
+            ("userId", uid.clone()),
+            ("IncludeItemTypes", "Audio".into()),
+            ("Recursive", "true".into()),
+            ("ArtistIds", artist_id.to_owned()),
+            ("SortBy", "PlayCount,SortName".into()),
+            ("SortOrder", "Descending".into()),
+            ("Limit", limit.to_string()),
+            ("Fields", "MediaSources,PrimaryImageAspectRatio".into()),
+        ];
+        let key = format!("artist_tracks:{artist_id}:{limit}:{uid}");
+        let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
+        Ok(res.items_only(Track::from_dto))
     }
 
     pub async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {

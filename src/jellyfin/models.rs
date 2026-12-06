@@ -37,6 +37,10 @@ pub struct ItemDto {
     pub item_count: Option<u64>,
     #[serde(default)]
     pub song_count: Option<u64>,
+    #[serde(default)]
+    pub production_year: Option<i64>,
+    #[serde(default)]
+    pub child_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,6 +98,7 @@ pub struct Album {
     pub artists: Vec<String>,
     pub cover_item_id: Option<String>,
     pub track_count: Option<u64>,
+    pub year: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +112,7 @@ pub struct Playlist {
 pub struct Artist {
     pub id: String,
     pub name: String,
+    pub cover_item_id: Option<String>,
 }
 
 /// One page of a browsable collection.
@@ -166,7 +172,11 @@ impl Album {
             title: item.name.clone().unwrap_or_default(),
             artists: item.artists.clone(),
             cover_item_id: cover_of(item),
-            track_count: item.song_count.or(item.recursive_item_count),
+            track_count: item
+                .song_count
+                .or(item.child_count)
+                .or(item.recursive_item_count),
+            year: item.production_year,
         }
     }
 }
@@ -186,6 +196,7 @@ impl Artist {
         Self {
             id: item.id.clone(),
             name: item.name.clone().unwrap_or_default(),
+            cover_item_id: cover_of(item),
         }
     }
 }

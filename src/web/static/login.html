@@ -3,14 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TS6 Music Bot — login</title>
+<meta name="theme-color" content="#0f1115">
+<title>Sign in — TS6 Music Bot</title>
+<link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body class="login">
-<form method="post" action="/login" class="card" autocomplete="off">
-  <h1>TS6 Music Bot</h1>
-  <input type="password" name="password" placeholder="password" autofocus>
-  <button type="submit">Sign in</button>
+<form method="post" action="/login" class="login-card" autocomplete="off">
+  <div class="logo">
+    <img src="/assets/icon.svg" alt="">
+    <h1>TS6 Music Bot</h1>
+  </div>
+  <p class="hint">Fastest way in: send <code>!weblogin</code> to the bot in TeamSpeak and open the link it privately sends you.</p>
+  <div class="field">
+    <label for="code">Login code</label>
+    <input id="code" name="code" type="text" placeholder="XXXX-XXXX" autocomplete="one-time-code"
+           autocapitalize="characters" spellcheck="false" autofocus>
+  </div>
+  <button class="login-btn" type="submit" name="action" value="code">Enter code</button>
+  <div class="login-divider">or use the password</div>
+  <div class="field">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" placeholder="password">
+  </div>
+  <button class="ghost login-btn" type="submit" name="action" value="password">Sign in</button>
 </form>
 </body>
 </html>

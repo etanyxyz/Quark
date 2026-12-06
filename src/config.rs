@@ -44,6 +44,8 @@ pub struct Config {
     pub web_password: String,
     /// Phase 8 persistence file (queue/position/volume/modes).
     pub state_path: std::path::PathBuf,
+    /// Public base URL of the web UI (deprecated: see `public_web_url`).
+    pub web_public_url: Option<String>,
 
     // Behaviour
     pub idle_grace_secs: u64,
@@ -106,6 +108,7 @@ impl Config {
         let state_path = std::path::PathBuf::from(
             optional("STATE_PATH").unwrap_or_else(|| "data/state.json".into()),
         );
+        let web_public_url = optional("WEB_PUBLIC_URL");
 
         let idle_grace_secs = parse_or("IDLE_GRACE_SECS", 60)?;
         let resume_on_return = parse_bool_or("RESUME_ON_RETURN", true)?;
@@ -152,6 +155,7 @@ impl Config {
             web_bind,
             web_password,
             state_path,
+            web_public_url,
             idle_grace_secs,
             resume_on_return,
             default_volume,
@@ -162,6 +166,26 @@ impl Config {
             presence_mode,
             data_dir,
         })
+    }
+
+    /// Base URL users should open: `WEB_PUBLIC_URL` when set, else derived
+    /// from `WEB_BIND` using this machine's primary IPv4 address.
+    pub fn public_web_url(&self) -> String {
+        if let Some(u) = self.web_public_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            return u.trim_end_matches('/').to_string();
+        }
+        let (host, port) = match self.web_bind.rsplit_once(':') {
+            Some((h, p)) => (h.trim_matches(['[', ']']), p),
+            None => (self.web_bind.as_str(), "8080"),
+        };
+        let host = if host.is_empty() || host == "0.0.0.0" || host == "::" {
+            local_ipv4()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "127.0.0.1".into())
+        } else {
+            host.to_string()
+        };
+        format!("http://{host}:{port}")
     }
 
     /// Log-safe one-line summary (secrets masked, only presence/length shown).
@@ -189,6 +213,14 @@ impl Config {
             if self.music_codec { "music" } else { "voice" },
         )
     }
+}
+
+/// Primary outbound IPv4 (no packets are sent; the kernel picks the route).
+pub fn local_ipv4() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_loopback()).then_some(ip)
 }
 
 fn auth_kind(key: Option<&str>, user: Option<&str>) -> &'static str {

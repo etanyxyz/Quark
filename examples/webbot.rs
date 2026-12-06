@@ -87,10 +87,20 @@ async fn main() -> Result<()> {
     let identity = load_or_create_identity(
         cfg.ts_identity_path.to_str().expect("identity path not utf-8"),
     )?;
+    // --- Phase 11: web SSO codes + public URL for the description ---
+    let codes = std::sync::Arc::new(ts6_music_bot::web::CodeStore::new(Duration::from_secs(300)));
+    let web_url = cfg.public_web_url();
+
     let (chat_ev_tx, chat_ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (chat_out_tx, chat_out_rx) = tokio::sync::mpsc::unbounded_channel();
     ts6_music_bot::ts::spawn_chat(
-        ts6_music_bot::ts::ChatCtx::new(player.clone(), Arc::clone(&jf), chat_wq.clone()),
+        ts6_music_bot::ts::ChatCtx::new(
+            player.clone(),
+            Arc::clone(&jf),
+            chat_wq.clone(),
+            Some(std::sync::Arc::clone(&codes)),
+            Some(web_url.clone()),
+        ),
         chat_ev_rx,
         chat_out_tx.clone(),
     );
@@ -116,6 +126,7 @@ async fn main() -> Result<()> {
         Arc::clone(&jf),
         chat_wq.clone(),
         cfg.ts_nickname.clone(),
+        Some(web_url.clone()),
         avatar_on.then(|| chat_out_tx.clone()),
     );
 
@@ -141,7 +152,16 @@ async fn main() -> Result<()> {
     );
 
     // web GUI/API
-    let _web = web::spawn(&cfg, player.clone(), sup.clone(), Arc::clone(&jf), backend.clone()).await?;
+    let _web = web::spawn(
+        &cfg,
+        player.clone(),
+        sup.clone(),
+        Arc::clone(&jf),
+        backend.clone(),
+        std::sync::Arc::clone(&codes),
+        web_url.clone(),
+    )
+    .await?;
     println!("WEB-listening http://{}", cfg.web_bind);
 
     // lifecycle: SIGTERM -> clean shutdown; periodic alive marker.
