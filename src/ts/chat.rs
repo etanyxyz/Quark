@@ -114,7 +114,11 @@ const HELP: &str = "!play <q|n> !search <q> !queue !next !prev !pause !resume !s
 
 fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
-    format!("{}:{:02}", s / 60, s % 60)
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 fn truncate(s: &str) -> String {
@@ -190,6 +194,9 @@ pub fn queue_line(s: &Snapshot, max: usize) -> String {
 
 /// Search-result cache size per client (also caps memory).
 const SEARCH_KEEP: usize = 5;
+/// Upper bound on distinct clients kept in the search cache; clids are
+/// recycled by the server, so dropping an arbitrary entry is enough (#19).
+const SEARCH_CLIENTS: usize = 64;
 
 pub struct ChatCtx {
     pub player: PlayerHandle,
@@ -296,9 +303,21 @@ impl ChatCtx {
                     Some(wq) => wq.client_channel(ev.invoker_id).await.ok().flatten(),
                     None => None,
                 };
+                // Only promise the move when WebQuery resolved the target
+                // channel. Without a resolution the supervisor falls back
+                // to its local bookkeeping — which only knows clients that
+                // joined after the bot — and may fail; say so instead of
+                // claiming a move that may never happen (#11).
+                let reply = match channel {
+                    Some(_) => Self::reply("coming to you", ev),
+                    None => Self::reply(
+                        "couldn't resolve your channel — attempting a local move (WebQuery makes !summon reliable)",
+                        ev,
+                    ),
+                };
                 vec![
                     ChatReply::Summon { client_id: ev.invoker_id, channel },
-                    Self::reply("coming to you", ev),
+                    reply,
                 ]
             }
             Cmd::Vol(arg) => {
@@ -375,6 +394,14 @@ impl ChatCtx {
                                 )
                             })
                             .collect();
+                        if self.searches.len() >= SEARCH_CLIENTS
+                            && !self.searches.contains_key(&ev.invoker_id)
+                        {
+                            // Bound memory (#19).
+                            if let Some(k) = self.searches.keys().next().copied() {
+                                self.searches.remove(&k);
+                            }
+                        }
                         self.searches.insert(ev.invoker_id, tracks);
                         vec![Self::reply(
                             format!("{} — !play <n>", lines.join(" | ")),
@@ -539,5 +566,13 @@ mod tests {
         let t = truncate(&long);
         assert_eq!(t.chars().count(), MAX_REPLY_CHARS);
         assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn fmt_dur_covers_hours() {
+        assert_eq!(fmt_dur(65.0), "1:05");
+        assert_eq!(fmt_dur(263.0), "4:23");
+        assert_eq!(fmt_dur(3723.4), "1:02:03");
+        assert_eq!(fmt_dur(-5.0), "0:00");
     }
 }

@@ -144,7 +144,8 @@ impl AudioBackend {
             .spawn({
                 let ring = Arc::clone(&ring);
                 let shared = Arc::clone(&shared);
-                move || manager_loop(rx, ring, shared)
+                let controls = controls.clone();
+                move || manager_loop(rx, ring, shared, controls)
             })
             .expect("spawn audio manager");
 
@@ -292,12 +293,17 @@ fn queued(job: PlayJob, started: bool, frames_at_start: Option<usize>) -> Queued
     }
 }
 
-fn manager_loop(rx: Receiver<Msg>, ring: Arc<PcmRing>, shared: Arc<Mutex<Shared>>) {
+fn manager_loop(
+    rx: Receiver<Msg>,
+    ring: Arc<PcmRing>,
+    shared: Arc<Mutex<Shared>>,
+    controls: PacerControls,
+) {
     let mut active: Option<Active> = None;
 
     macro_rules! handle {
         ($msg:expr) => {
-            handle_msg($msg, &mut active, &ring, &shared)
+            handle_msg($msg, &mut active, &ring, &shared, &controls)
         };
     }
 
@@ -428,15 +434,31 @@ fn handle_msg(
     active: &mut Option<Active>,
     ring: &Arc<PcmRing>,
     shared: &Mutex<Shared>,
+    controls: &PacerControls,
 ) -> bool {
     match msg {
         Msg::Shutdown => true,
         Msg::Replace(job) => {
             interrupt(active);
-            ring.drain();
-            let base = ring.delivered_frames();
-            let qj = queued(job, true, Some(base));
+            // Publish the job *before* the drain handshake: while the
+            // manager waits for the pacer's ack, an empty job list would
+            // read as `finished` to the actor's run-dry check, which
+            // stops playback mid-switch. The decode itself only starts
+            // after the ack, so the drain still cannot race the
+            // concurrent pop nor leak stale samples (#12).
+            let qj = queued(job, true, Some(ring.delivered_frames()));
             shared.lock().unwrap().jobs = VecDeque::from([qj.clone()]);
+            controls.drain();
+            // Re-anchor the start to the post-drain delivered count: the
+            // pacer may have popped stale samples while the ack was in
+            // flight, and position accounting must start from zero.
+            let base = ring.delivered_frames();
+            {
+                let mut s = shared.lock().unwrap();
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.entry_id == qj.entry_id) {
+                    j.frames_at_start = Some(base);
+                }
+            }
             *active = Some(start_decode(&qj, ring));
             false
         }
@@ -467,7 +489,7 @@ fn handle_msg(
         }
         Msg::Flush => {
             interrupt(active);
-            ring.drain();
+            controls.drain();
             shared.lock().unwrap().jobs.clear();
             false
         }

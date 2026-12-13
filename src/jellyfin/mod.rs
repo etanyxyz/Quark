@@ -591,10 +591,15 @@ impl Jellyfin {
     /// Server-side transcode to `container` (e.g. "mp3") via
     /// `/Audio/{id}/universal`, capped like [`audio`]. Used as fallback for
     /// codecs symphonia cannot decode or files over the size cap.
+    ///
+    /// `audio_codec` is passed explicitly: Jellyfin 12 requires it, and it
+    /// does not always equal the container name (e.g. ogg → vorbis) —
+    /// deriving one from the other silently produced wrong requests (#14).
     pub async fn transcode(
         &self,
         track_id: &str,
         container: &str,
+        audio_codec: &str,
         max_bitrate_bps: u32,
     ) -> Result<Bytes> {
         let resp = self
@@ -602,7 +607,7 @@ impl Jellyfin {
                 &format!("/Audio/{track_id}/universal"),
                 &[
                     ("container", container.to_owned()),
-                    ("audioCodec", container.to_owned()),
+                    ("audioCodec", audio_codec.to_owned()),
                     ("maxStreamingBitrate", max_bitrate_bps.to_string()),
                     ("deviceId", self.device_id.clone()),
                 ],

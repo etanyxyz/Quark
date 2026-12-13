@@ -132,7 +132,9 @@ async fn transcode(
     track: &crate::jellyfin::models::Track,
 ) -> Result<EncodedFile> {
     let fmt = "mp3".to_string();
-    let data = jf.transcode(&track.id, &fmt, 320_000).await?;
+    // container == codec for mp3 (the verified Jellyfin 12 pair, see
+    // AGENT.md); other containers would need their own codec name (#14).
+    let data = jf.transcode(&track.id, &fmt, "mp3", 320_000).await?;
     if let Ok(p) = std::env::var("TRANSCODE_DUMP") {
         std::fs::write(&p, &data).ok();
         tracing::info!("transcode dumped to {p}");
@@ -155,31 +157,41 @@ async fn transcode(
 /// Skip a leading ID3v2 tag. Jellyfin's MP3 transcodes embed a v2.3 tag with
 /// TXXX frames; symphonia 0.6.1 then demuxes fine but decodes every packet to
 /// an empty buffer (silent playback, no error). Verified fix: strip it.
+///
+/// Layout facts (ID3v2 spec, verified against id3v2.2.0.txt §3.1): the tag
+/// header is 10 bytes in *every* version, and the size at bytes 6..10 covers
+/// everything after the header — **extended header included** — so stripping
+/// needs no ext-header arithmetic. The size is a 28-bit synchsafe integer
+/// for v2.2 and v2.4, plain big-endian for v2.3. (The 3-byte size v2.2 is
+/// famous for applies to its *frames*, not the tag header.)
 fn strip_id3(data: &[u8]) -> &[u8] {
     if data.len() < 10 || &data[..3] != b"ID3" {
         return data;
     }
-    // Size at bytes 6..10: v2.4 ("03" here is the revision; major is data[3])
-    // uses syncsafe integers, v2.2/v2.3 plain big-endian.
     let major = data[3];
-    let size = if major >= 4 {
-        ((data[6] as usize) << 21)
-            | ((data[7] as usize) << 14)
-            | ((data[8] as usize) << 7)
-            | (data[9] as usize)
-    } else {
+    let size = if major == 3 {
         u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize
+    } else {
+        // v2.2 / v2.4: synchsafe (7 bits per byte).
+        synchsafe(&data[6..10])
     };
-    let mut skip = 10 + size;
-    if data[5] & 0x10 != 0 {
-        skip += 10;
-    }
-    if skip < data.len() {
+    let skip = 10 + size;
+    if skip <= data.len() {
         tracing::debug!("strip_id3: skipping {skip} bytes (v2.{major})");
         &data[skip..]
     } else {
+        // Declared size runs past the end: malformed; leave as-is and let
+        // the probe/decode path report it.
         data
     }
+}
+
+/// 28-bit synchsafe integer: 7 bits per byte, most significant first.
+fn synchsafe(b: &[u8]) -> usize {
+    ((b[0] as usize & 0x7f) << 21)
+        | ((b[1] as usize & 0x7f) << 14)
+        | ((b[2] as usize & 0x7f) << 7)
+        | (b[3] as usize & 0x7f)
 }
 
 /// Open `data`, run `f` with the format reader, return its result.
@@ -350,6 +362,56 @@ mod tests {
     fn garbage_is_unsupported_not_panic() {
         let r = probe_params(&[0u8; 512], None);
         assert!(matches!(r, Err(SourceError::Unsupported(_))));
+    }
+
+    #[test]
+    fn strip_id3_covers_all_versions() {
+        // v2.3, plain size, no extended header (the Jellyfin case):
+        // the size covers everything after the 10-byte header.
+        let mut d = b"ID3\x03\x00\x00".to_vec();
+        d.extend_from_slice(&[0, 0, 0, 20]);
+        d.extend_from_slice(&[0; 20]); // tag content
+        d.extend_from_slice(&[0xAA; 20]); // audio
+        assert_eq!(strip_id3(&d), &[0xAA; 20][..]);
+
+        // v2.3 + extended header: the tag size covers the ext header too,
+        // so a single size field locates the audio — no ext arithmetic.
+        let mut d = b"ID3\x03\x00\x40".to_vec();
+        d.extend_from_slice(&[0, 0, 0, 10]); // tag size = ext header only
+        d.extend_from_slice(&[0, 0, 0, 6]); // ext size field = 6
+        d.extend_from_slice(&[0; 6]); // ext remainder → 4+6 = 10 bytes
+        d.extend_from_slice(&[0xBB; 5]); // audio after the tag
+        assert_eq!(strip_id3(&d), &[0xBB; 5][..]);
+
+        // v2.4 synchsafe tag size: 128 = $00 00 01 00 (plain BE would
+        // read 1 and stop inside the tag).
+        let mut d = b"ID3\x04\x00\x00".to_vec();
+        d.extend_from_slice(&[0, 0, 1, 0]);
+        d.extend_from_slice(&[0; 128]); // tag content
+        d.extend_from_slice(&[0xCC; 9]); // audio
+        assert_eq!(strip_id3(&d), &[0xCC; 9][..]);
+
+        // v2.2: same 10-byte header, synchsafe size (spec §3.1).
+        // 130 = $00 00 01 02 (plain BE would read 258).
+        let mut d = b"ID3\x02\x00\x00".to_vec();
+        d.extend_from_slice(&[0, 0, 1, 2]);
+        d.extend_from_slice(&[0; 130]); // tag content
+        d.extend_from_slice(&[0xDD; 9]); // audio
+        assert_eq!(strip_id3(&d), &[0xDD; 9][..]);
+
+        // Not a tag: untouched. Tag-only file: stripped to empty (the
+        // probe then fails → transcode fallback beats silent decode).
+        assert_eq!(strip_id3(b"not a tag"), b"not a tag");
+        let mut d = b"ID3\x03\x00\x00".to_vec();
+        d.extend_from_slice(&[0, 0, 0, 3]);
+        d.extend_from_slice(&[0, 0, 0]);
+        assert!(strip_id3(&d).is_empty());
+
+        // Declared size past the end: malformed, left as-is.
+        let mut d = b"ID3\x03\x00\x00".to_vec();
+        d.extend_from_slice(&[0, 0xFF, 0xFF, 0xFF]);
+        d.extend_from_slice(&[0xEE; 4]);
+        assert_eq!(strip_id3(&d), &d[..]);
     }
 
     #[test]

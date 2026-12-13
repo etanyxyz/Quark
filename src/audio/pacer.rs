@@ -8,7 +8,7 @@
 //! honest (and are counted in the stats).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::audio::encoder::{CHANNELS, FRAME_STEREO_SAMPLES, OpusEncoder};
@@ -27,6 +27,12 @@ pub struct PacerControls {
     sent: Arc<std::sync::atomic::AtomicU64>,
     underruns: Arc<std::sync::atomic::AtomicU64>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Drain handshake (#12): the manager bumps `drain_req`; the pacer
+    /// thread — the ring's only consumer — services it and advances
+    /// `drain_ack`. A manager-side `ring.drain()` used to race the
+    /// concurrent `pop()` and could leak stale samples after seek/stop.
+    drain_req: Arc<AtomicU64>,
+    drain_ack: Arc<AtomicU64>,
 }
 
 impl PacerControls {
@@ -38,6 +44,8 @@ impl PacerControls {
             sent: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             underruns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            drain_req: Arc::new(AtomicU64::new(0)),
+            drain_ack: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -73,6 +81,31 @@ impl PacerControls {
 
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Ask the pacer thread to drop everything queued (seek / stop), and
+    /// wait until it has (#12). The drain runs *on the consumer thread*,
+    /// so it cannot race a `pop()`; the wait is bounded — if the pacer is
+    /// gone, the caller proceeds anyway.
+    pub fn drain(&self) {
+        let req = self.drain_req.fetch_add(1, Ordering::SeqCst) + 1;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.drain_ack.load(Ordering::Acquire) < req {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Service a pending drain request *on the pacer thread* — the ring's only
+/// consumer — and acknowledge it (#12).
+fn service_drain(ring: &PcmRing, controls: &PacerControls) {
+    let req = controls.drain_req.load(Ordering::Acquire);
+    if req != controls.drain_ack.load(Ordering::Acquire) {
+        ring.drain();
+        controls.drain_ack.store(req, Ordering::Release);
     }
 }
 
@@ -115,12 +148,15 @@ pub fn run(
     let mut pcm = [0f32; FRAME_STEREO_SAMPLES];
     // Prefill: give the decoder thread a moment so the first frames are real
     // audio rather than counted silence (capped, so a silent start still
-    // paces correctly).
+    // paces correctly). Drain requests are serviced here too — otherwise a
+    // Replace arriving during prefill would block on the ack for the full
+    // prefill window (#12).
     let prefill_deadline = Instant::now() + Duration::from_millis(200);
     while ring.len() < pcm.len()
         && Instant::now() < prefill_deadline
         && !controls.stopped()
     {
+        service_drain(ring, controls);
         std::thread::sleep(Duration::from_millis(2));
     }
     let start_wall = Instant::now();
@@ -131,6 +167,9 @@ pub fn run(
     while !controls.stopped() {
         let now = Instant::now();
         if controls.is_paused() {
+            // Drain requests are still serviced while parked — a seek or
+            // stop during a pause must not leave stale samples behind (#12).
+            service_drain(ring, controls);
             // Keep the schedule anchored to wall-clock while paused so that
             // resume does not fire a burst of overdue frames.
             due = now + Duration::from_millis(TICK_MS);
@@ -147,6 +186,10 @@ pub fn run(
                 due = now;
             }
         }
+
+        // A drain request lands between ticks; service it right before the
+        // pop so no stale sample is sent after a seek/stop (#12).
+        service_drain(ring, controls);
 
         let popped = ring.pop(&mut pcm);
         if popped < pcm.len() {
@@ -367,5 +410,38 @@ mod tests {
         let after = avg(&sizes[mid..]);
         println!("live bitrate: before {before:.0} B, after {after:.0} B");
         assert!(after > before * 1.8, "frame sizes did not grow: {before:.0} -> {after:.0}");
+    }
+
+    #[test]
+    fn drain_is_acked_and_clears_the_ring() {
+        // #12: drains run on the pacer thread (the ring's only consumer)
+        // and the requester waits for the acknowledgement — a manager-side
+        // drain used to race the concurrent pop and could leak stale audio.
+        let ring = Arc::new(PcmRing::standard());
+        let controls = PacerControls::new(80);
+        let enc = OpusEncoder::new(crate::audio::encoder::App::Audio, 96_000).unwrap();
+        let settings = AudioSettings::new(false, 96);
+        let h = spawn(Arc::clone(&ring), controls.clone(), enc, settings, |_| true);
+        // Push ~10 frames; the pacer consumes ~1 per 20 ms tick, so several
+        // remain when the drain lands.
+        let rc = Arc::clone(&ring);
+        let prod = std::thread::spawn(move || {
+            let buf = vec![0.25f32; FRAME_STEREO_SAMPLES * 10];
+            let mut off = 0;
+            while off < buf.len() {
+                let n = rc.push(&buf[off..]);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    off += n;
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        controls.drain();
+        assert_eq!(ring.len(), 0, "ring must be empty after an acked drain");
+        controls.stop();
+        prod.join().unwrap();
+        h.join().unwrap();
     }
 }

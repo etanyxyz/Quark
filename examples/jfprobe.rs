@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     let tracks = jf.album_tracks(&albums[0].id).await?;
     if let Some(t) = tracks.first() {
         println!("probe track: {:?} {:?} {:?}", t.title, t.container, t.codec);
-        match jf.transcode(&t.id, "mp3", 192_000).await {
+        match jf.transcode(&t.id, "mp3", "mp3", 192_000).await {
             Ok(b) => {
                 let parsable =
                     quark::audio::source::probe_params(&b, Some("mp3")).is_ok();

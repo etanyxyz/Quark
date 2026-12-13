@@ -538,10 +538,19 @@ impl Actor {
                 if cur.is_some() {
                     // Restored: visible as paused at the saved position; no
                     // audio until a connect/manual resume asks for it.
+                    // Clamp to the track length: a stale saved position
+                    // (metadata shrank since) would otherwise seek past
+                    // EOF and skip the track instantly (#21).
+                    let dur = self
+                        .queue
+                        .current()
+                        .map_or(0.0, |e| e.track.duration.as_secs_f64());
+                    let pos = position.max(0.0);
+                    let pos = if dur > 0.0 { pos.min(dur) } else { pos };
                     self.state = PlayState::Paused;
                     self.backend.set_paused(true);
                     self.resume_at = Some(ResumeAt {
-                        position: Duration::from_secs_f64(position.max(0.0)),
+                        position: Duration::from_secs_f64(pos),
                         wanted: was_playing,
                     });
                 }

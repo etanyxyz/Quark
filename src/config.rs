@@ -93,10 +93,7 @@ impl Config {
         let ts_host = optional("TS_HOST").unwrap_or_else(|| "127.0.0.1".into());
         let ts_port = parse_or("TS_PORT", 9987)?;
         let ts_channel = match optional("TS_CHANNEL") {
-            Some(ref v) if !v.is_empty() => match v.parse::<i64>() {
-                Ok(id) => ChannelTarget::Id(id),
-                Err(_) => ChannelTarget::Name(v.clone()),
-            },
+            Some(ref v) if !v.is_empty() => channel_target_of(v)?,
             _ => ChannelTarget::Name("Music".into()),
         };
         let ts_nickname = optional("TS_NICKNAME").unwrap_or_else(|| "Quark".into());
@@ -264,6 +261,17 @@ fn required(key: &str) -> Result<String> {
     Ok(v)
 }
 
+/// `TS_CHANNEL`: numeric (non-negative) → id, anything else → name. A
+/// negative id would wrap to a huge u64 in the join request and fail
+/// obscurely, so it is rejected here (#16).
+fn channel_target_of(v: &str) -> Result<ChannelTarget> {
+    match v.parse::<i64>() {
+        Ok(id) if id >= 0 => Ok(ChannelTarget::Id(id)),
+        Ok(_) => anyhow::bail!("TS_CHANNEL={v:?}: channel ids must not be negative"),
+        Err(_) => Ok(ChannelTarget::Name(v.to_owned())),
+    }
+}
+
 fn optional(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
@@ -318,5 +326,15 @@ mod tests {
             ChannelTarget::Id(123)
         );
         assert!("Music".parse::<i64>().is_err());
+    }
+
+    #[test]
+    fn channel_target_rejects_negative_ids() {
+        assert_eq!(channel_target_of("42").unwrap(), ChannelTarget::Id(42));
+        assert_eq!(
+            channel_target_of("Music").unwrap(),
+            ChannelTarget::Name("Music".into())
+        );
+        assert!(channel_target_of("-1").is_err(), "negative id must fail fast");
     }
 }

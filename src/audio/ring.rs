@@ -107,6 +107,10 @@ impl PcmRing {
     }
 
     /// Consumer-side drop of everything currently queued (seek / stop).
+    /// **Must be called from the consumer (pacer) thread**: the manager
+    /// requests a drain through `PacerControls::drain()`, which the pacer
+    /// services on its own tick — a concurrent `pop()` from another thread
+    /// would race the head index and could re-expose discarded samples (#12).
     /// Samples the producer pushes after this may be lost; that is fine for
     /// seek semantics (the producer restarts anyway, gated by `stop`).
     /// `delivered` is *not* reset — position accounting is the caller's job
