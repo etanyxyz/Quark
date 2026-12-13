@@ -692,7 +692,27 @@ impl Actor {
     // ---- background polling ----
 
     fn on_tick(&mut self) {
+        // Surface decode failures reported by the backend (#6) — including
+        // when idle: the failure may have just ended the queue.
+        let mut surfaced = false;
+        for (id, msg) in self.backend.take_decode_errors() {
+            let title = self
+                .find_entry(id)
+                .map(|e| e.track.title.clone())
+                .unwrap_or_default();
+            let text = if title.is_empty() {
+                format!("decode failed: {msg}")
+            } else {
+                format!("skipped {title:?}: {msg}")
+            };
+            tracing::warn!("player: {text}");
+            self.last_error = Some(text);
+            surfaced = true;
+        }
         if self.state == PlayState::Stopped {
+            if surfaced {
+                self.publish();
+            }
             return;
         }
         let p = self.backend.progress();
@@ -828,6 +848,7 @@ impl Actor {
             || cur.volume != self.backend.volume()
             || cur.whisper != whisper
             || cur.bitrate_kbps != bitrate_kbps
+            || cur.last_error != self.last_error
             || cur.history.len() != self.history.len()
             || cur.history.first().map(|h| (&h.track.id, h.at))
                 != self.history.first().map(|h| (&h.track.id, h.at))
@@ -1412,5 +1433,53 @@ mod tests {
             "pacer still running after exhaustion: {sent1} -> {sent2}"
         );
         c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decode_failure_surfaces_as_last_error() {
+        // #6: bytes the decoder cannot open must surface as last_error —
+        // not vanish silently while the track is skipped.
+        struct GarbageFetcher;
+        impl Fetcher for GarbageFetcher {
+            fn fetch(
+                &self,
+                _track: Track,
+            ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>> {
+                Box::pin(async move {
+                    Ok(EncodedFile {
+                        data: bytes::Bytes::from_static(b"this is not a media file"),
+                        ext: None,
+                        transcoded: false,
+                    })
+                })
+            }
+        }
+        let settings = AudioSettings::new(false, 128);
+        let (b, t) = AudioBackend::spawn(settings.clone(), 100, |_| true).unwrap();
+        let (h, _task) = Player::spawn_with(
+            Arc::new(GarbageFetcher),
+            b.clone(),
+            100,
+            settings,
+            Duration::from_millis(50),
+        );
+        h.send(Command::Play {
+            tracks: vec![ttrack(1, 2.0)],
+            start: 0,
+        })
+        .unwrap();
+        let s = wait_for(&h, 3000, |s| s.last_error.is_some()).await;
+        let err = s.last_error.clone().unwrap();
+        assert!(
+            err.contains("skipped") && err.contains("T1"),
+            "unexpected error text: {err}"
+        );
+        // The failed track must not stall the queue: it is skipped and the
+        // (now exhausted) queue stops cleanly.
+        let s2 = wait_for(&h, 3000, |s| s.state == PlayState::Stopped).await;
+        assert_eq!(s2.state, PlayState::Stopped);
+        assert!(s2.last_error.is_some(), "error must survive the skip");
+        h.send(Command::Stop).unwrap();
+        t.shutdown();
     }
 }

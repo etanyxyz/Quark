@@ -65,6 +65,18 @@ impl QueuedJob {
 struct Shared {
     jobs: VecDeque<QueuedJob>,
     paused: bool,
+    /// Decode failures waiting for the player actor to surface them (#6):
+    /// without this a broken track was skipped with no log and no
+    /// `last_error` for the GUI.
+    decode_errors: Vec<(EntryId, String)>,
+}
+
+/// What a decode thread returns: stats plus a fatal-error message when
+/// decoding failed. The track is skipped either way; the message is what
+/// makes the skip diagnosable.
+struct DecodeOutcome {
+    stats: source::DecodeStats,
+    error: Option<String>,
 }
 
 enum Msg {
@@ -103,6 +115,13 @@ impl AudioBackend {
     /// Live (frames_sent, underrun_frames, bytes) from the pacer.
     pub fn stats(&self) -> (u64, u64, u64) {
         self.controls.live_stats()
+    }
+
+    /// Decode failures reported by the manager thread since the last call
+    /// (entry id + message); the actor surfaces them as `last_error` (#6).
+    pub fn take_decode_errors(&self) -> Vec<(EntryId, String)> {
+        let mut s = self.shared.lock().unwrap();
+        std::mem::take(&mut s.decode_errors)
     }
 
     /// Spawns the pacer (Opus packets to `sink`; returning false aborts it,
@@ -232,7 +251,7 @@ impl BackendThreads {
     }
 }
 
-type Active = (EntryId, Arc<AtomicBool>, JoinHandle<source::DecodeStats>);
+type Active = (EntryId, Arc<AtomicBool>, JoinHandle<DecodeOutcome>);
 
 fn start_decode(job: &QueuedJob, ring: &Arc<PcmRing>) -> Active {
     let flag = Arc::new(AtomicBool::new(false));
@@ -242,8 +261,12 @@ fn start_decode(job: &QueuedJob, ring: &Arc<PcmRing>) -> Active {
     let start = job.start_secs;
     let handle = std::thread::Builder::new()
         .name("audio-decode".into())
-        .spawn(move || {
-            source::decode_to_ring(&file, start, &r2, &f2).unwrap_or_default()
+        .spawn(move || match source::decode_to_ring(&file, start, &r2, &f2) {
+            Ok(stats) => DecodeOutcome { stats, error: None },
+            Err(e) => DecodeOutcome {
+                stats: source::DecodeStats::default(),
+                error: Some(format!("{e:#}")),
+            },
         })
         .expect("spawn decoder thread");
     (job.entry_id, flag, handle)
@@ -289,19 +312,39 @@ fn manager_loop(rx: Receiver<Msg>, ring: Arc<PcmRing>, shared: Arc<Mutex<Shared>
         }
 
         // ---- retire a finished decode, then start the next chained job ----
-        let mut retired: Option<(EntryId, usize, bool)> = None;
+        let mut retired: Option<(EntryId, usize, bool, Option<String>)> = None;
         if let Some((_, _, h)) = &active {
             if h.is_finished() {
                 let (id, stop, h) = active.take().unwrap();
                 let _ = stop;
-                let stats = h.join().ok();
-                retired = Some((id, stats.map_or(0, |x| x.frames), stats.map_or(true, |x| x.aborted)));
+                retired = Some(match h.join() {
+                    Ok(outcome) => {
+                        if let Some(e) = &outcome.error {
+                            tracing::error!("decode failed for entry {id}: {e}");
+                        }
+                        (id, outcome.stats.frames, outcome.stats.aborted, outcome.error)
+                    }
+                    Err(e) => {
+                        // std thread join errors are `Box<dyn Any + Send>`:
+                        // recover the panic payload for a readable message.
+                        let payload = e
+                            .downcast::<String>()
+                            .map(|s| *s)
+                            .or_else(|e| e.downcast::<&str>().map(|s| (*s).to_string()))
+                            .unwrap_or_else(|_| "unknown panic payload".to_string());
+                        tracing::error!("decode thread for entry {id} panicked: {payload}");
+                        (id, 0, true, Some(format!("decode thread panicked: {payload}")))
+                    }
+                });
             }
         }
-        if let Some((id, written, aborted)) = retired {
+        if let Some((id, written, aborted, err)) = retired {
             let mut to_start: Option<QueuedJob> = None;
             {
                 let mut s = shared.lock().unwrap();
+                if let Some(e) = &err {
+                    s.decode_errors.push((id, e.clone()));
+                }
                 let mut boundary = None;
                 if let Some(j) = s.jobs.iter_mut().find(|j| j.entry_id == id) {
                     j.frames_written = Some(written);

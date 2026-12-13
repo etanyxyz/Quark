@@ -243,10 +243,25 @@ pub async fn load(jf: &Jellyfin, path: &Path) -> Result<Option<SavedState>> {
 /// Background saver: watches the player snapshot (position moves included)
 /// and writes at most once per [`DEBOUNCE`] while something changes.
 pub fn spawn_watcher(player: PlayerHandle, path: PathBuf) -> tokio::task::JoinHandle<()> {
+    spawn_watcher_debounced(player, path, DEBOUNCE)
+}
+
+fn spawn_watcher_debounced(
+    player: PlayerHandle,
+    path: PathBuf,
+    debounce: Duration,
+) -> tokio::task::JoinHandle<()> {
     let mut rx: watch::Receiver<Snapshot> = player.subscribe();
     tokio::spawn(async move {
         let mut dirty = false;
-        let mut last_write = std::time::Instant::now() - DEBOUNCE;
+        // An empty queue is only persisted once a non-empty one has been
+        // seen (#7): that distinguishes "the user cleared the queue" (must
+        // reach disk, or a restart resurrects the old one) from the startup
+        // snapshot before a restore lands (must never clobber a good file).
+        // Seeding from the current value covers a restore that was applied
+        // before this watcher subscribed.
+        let mut established = !rx.borrow().queue.is_empty();
+        let mut last_write = std::time::Instant::now() - debounce;
         loop {
             tokio::select! {
                 r = rx.changed() => {
@@ -254,20 +269,19 @@ pub fn spawn_watcher(player: PlayerHandle, path: PathBuf) -> tokio::task::JoinHa
                         return;
                     }
                     // borrow in a scope so the !Send guard never crosses await
-                    let changed = {
-                        let _now = rx.borrow_and_update();
-                        true
-                    };
-                    if changed {
-                        dirty = true;
+                    if !rx.borrow_and_update().queue.is_empty() {
+                        established = true;
                     }
+                    dirty = true;
                 }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            if dirty && last_write.elapsed() >= DEBOUNCE {
+            if dirty && last_write.elapsed() >= debounce {
                 let snap = player.snapshot();
-                // Do not persist an empty queue over a good file at startup.
                 if !snap.queue.is_empty() {
+                    established = true;
+                }
+                if established {
                     if let Err(e) = write_atomic(&path, &from_snapshot(&snap)) {
                         tracing::warn!("persist: save failed: {e:#}");
                     }
@@ -433,5 +447,94 @@ mod tests {
             assert_eq!(repeat_str(r), s);
             assert_eq!(repeat_of(s), r);
         }
+    }
+
+    /// Minimal fetcher: real (tiny) WAV bytes through the real decode path.
+    struct NoFetch;
+    impl crate::player::Fetcher for NoFetch {
+        fn fetch(
+            &self,
+            track: Track,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<crate::audio::source::EncodedFile>> + Send + '_>,
+        > {
+            let secs = track.duration.as_secs_f64();
+            Box::pin(async move { Ok(crate::player::backend::tone_wav_file(secs)) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watcher_persists_cleared_queue() {
+        // #7: a queue the user cleared must reach disk — otherwise a restart
+        // resurrects the old one. Uses a short debounce so the test stays fast.
+        let dir = std::env::temp_dir().join(format!("quark-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let old = SavedState {
+            version: VERSION,
+            saved_at: 0,
+            queue: vec![SavedTrack::from(&track("old", "Old"))],
+            current: 0,
+            position: 1.0,
+            volume: 30,
+            shuffle: false,
+            repeat: "off".into(),
+            was_playing: false,
+            whisper: false,
+            bitrate_kbps: 128,
+            history: vec![],
+        };
+        write_atomic(&path, &old).unwrap();
+
+        let settings = crate::audio::settings::AudioSettings::new(false, 128);
+        let (backend, threads) =
+            crate::player::AudioBackend::spawn(settings.clone(), 50, |_| true).unwrap();
+        let (player, _ptask) =
+            crate::player::Player::spawn(std::sync::Arc::new(NoFetch), backend, 50, settings);
+        let _watcher =
+            spawn_watcher_debounced(player.clone(), path.clone(), Duration::from_millis(100));
+
+        let t = Track {
+            id: "a".into(),
+            title: "A".into(),
+            artists: vec![],
+            artist_ids: vec![],
+            album: None,
+            album_id: None,
+            duration: Duration::from_secs_f64(0.2),
+            cover_item_id: None,
+            normalization_gain: None,
+            container: Some("wav".into()),
+            codec: None,
+            size_bytes: None,
+        };
+        player
+            .send(crate::player::Command::Play {
+                tracks: vec![t],
+                start: 0,
+            })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while player.snapshot().queue.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!player.snapshot().queue.is_empty(), "queue never became non-empty");
+
+        player.send(crate::player::Command::Clear).unwrap();
+        let mut persisted_empty = false;
+        while tokio::time::Instant::now() < deadline {
+            let empty = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<SavedState>(&raw).ok())
+                .is_some_and(|st| st.queue.is_empty());
+            if empty {
+                persisted_empty = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(persisted_empty, "cleared (empty) queue was not persisted");
+        threads.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

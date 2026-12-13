@@ -375,7 +375,6 @@ pub fn spawn_presence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::watch;
 
     #[test]
     fn query_mode_up_on_arrival_down_after_grace() {
