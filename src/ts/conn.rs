@@ -196,8 +196,19 @@ async fn run(
                     return;
                 }
                 SessionEnd::WantedDown => backoff = BACKOFF_MIN,
-                SessionEnd::Failed | SessionEnd::Lost => {
-                    tracing::warn!("supervisor: link down, retry in {backoff:?}");
+                SessionEnd::Lost => {
+                    // The link *was* up: the server was alive moments ago,
+                    // so retry promptly. Resetting here also un-ratchets the
+                    // ladder after every successful run — without it,
+                    // connected mode walked up to the 60 s cap on transient
+                    // blips and never came back down (#3).
+                    tracing::warn!("supervisor: link lost, retry in {BACKOFF_MIN:?}");
+                    backoff = BACKOFF_MIN;
+                    tokio::time::sleep(BACKOFF_MIN).await;
+                }
+                SessionEnd::Failed => {
+                    // The link never came up: escalate.
+                    tracing::warn!("supervisor: connect failed, retry in {backoff:?}");
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
@@ -551,11 +562,21 @@ async fn session(
 
     let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
     let _ = player.send(Command::SetPresence(Presence::Unknown));
+    // Keep playback intact across the outage: pause, do NOT flush. Flushing
+    // cleared the job list, which the actor read as "track finished" — it
+    // then burned the whole queue into the void while disconnected and
+    // restarted the reached track from zero on return (#1, #10). With jobs
+    // preserved, `ResyncAfterReturn` resumes in place at the frozen position.
+    if !matches!(end, SessionEnd::Gone) {
+        let _ = player.send(Command::AutoPause);
+    }
     // Keep publishing the dbid even after disconnect: the persistent identity
     // reuses the same client_database_id, so the presence poller must still
     // exclude the bot's lingering ghost row (self-reconnect loop otherwise).
     let _ = con.disconnect(DisconnectOptions::new());
-    backend.flush();
+    if matches!(end, SessionEnd::Gone) {
+        backend.flush();
+    }
     // Phase 1 rule: let the server process the disconnect before reconnects.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     Ok(end)
