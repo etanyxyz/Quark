@@ -8,9 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY src src
-COPY examples examples
-RUN cargo build --release --example webbot \
- && cp target/release/examples/webbot /usr/local/bin/quark
+RUN cargo build --release --bin quark \
+ && cp target/release/quark /usr/local/bin/quark
 
 FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

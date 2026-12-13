@@ -141,6 +141,17 @@ impl Config {
             Some("connected") => PresenceMode::Connected,
             _ => PresenceMode::Query,
         };
+        // Query mode lives or dies by WebQuery (presence polling, !summon,
+        // now-playing description): fail fast here with a clear message
+        // instead of panicking deep in the assembly (#8).
+        if presence_mode == PresenceMode::Query
+            && (ts_query_url.is_none() || ts_query_api_key.is_none())
+        {
+            anyhow::bail!(
+                "PRESENCE_MODE=query requires TS_QUERY_URL and TS_QUERY_API_KEY \
+                 (TeamSpeak WebQuery endpoint + API key)"
+            );
+        }
 
         let data_dir = PathBuf::from(optional("DATA_DIR").unwrap_or_else(|| "data".into()));
 

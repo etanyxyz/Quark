@@ -56,8 +56,8 @@ Notes:
 ## Build from source
 
 ```bash
-cargo build --release --example webbot
-./target/release/examples/webbot
+cargo build --release
+./target/release/quark
 ```
 
 Requires a recent Rust toolchain, `cmake`, `pkg-config` and OpenSSL headers
