@@ -377,12 +377,19 @@ impl Actor {
                 } else if self.state == PlayState::Playing
                     || (self.state == PlayState::Paused && self.auto_paused)
                 {
-                    self.state = PlayState::Playing;
-                    self.backend.set_paused(false);
-                    self.chained.clear();
                     if let Some(e) = self.queue.current() {
                         let id = e.id;
-                        self.start_entry(id, 0.0);
+                        // Resume in place when the backend still holds this
+                        // entry's job — an outage pauses without flushing
+                        // (#1/#10), so the position survives. Only a job we
+                        // cannot find (flushed/retired) replays from zero.
+                        let p = self.backend.progress();
+                        let live = p.entry_id == Some(id) && !p.finished;
+                        self.state = PlayState::Playing;
+                        self.backend.set_paused(false);
+                        if !live {
+                            self.start_entry(id, 0.0);
+                        }
                     }
                 }
             }
@@ -578,6 +585,10 @@ impl Actor {
             start_secs: seek,
             duration_secs: dur,
         });
+        // Replace discards *every* queued backend job, so no chained id can
+        // remain valid: a stale id keeps the run-out guard
+        // (`chained.is_empty()`) false forever and stalls playback (#2).
+        self.chained.clear();
         self.current_file = Some((id, Arc::clone(file)));
         self.pending_play = None;
         // Recently-played ring: one entry per track start, consecutive
@@ -671,7 +682,8 @@ impl Actor {
                     self.state = PlayState::Playing;
                     self.start_entry(id, 0.0);
                 }
-                None => self.state = PlayState::Stopped,
+                // stop_now: park the pacer and clear stale state (#5).
+                None => self.stop_now(),
             }
         }
         self.publish();
@@ -743,8 +755,9 @@ impl Actor {
                 }
                 None => {
                     tracing::info!("player: queue exhausted, stopping");
-                    self.state = PlayState::Stopped;
-                    self.backend.flush();
+                    // stop_now parks the pacer too — a bare flush left it
+                    // encoding/sending silence at 50 fps forever (#5).
+                    self.stop_now();
                 }
             }
         }
@@ -1280,6 +1293,124 @@ mod tests {
         assert_eq!(s.state, PlayState::Paused); // restored, never autoplays
         assert_eq!(s.volume, 55);
         assert_eq!(s.queue.len(), 1);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outage_pauses_and_resumes_in_place() {
+        // #1/#10: an outage pauses without flushing; the resync must
+        // continue at the frozen position instead of restarting from zero.
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 5.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 1500, |s| {
+            s.state == PlayState::Playing && s.position > Duration::from_millis(300)
+        })
+        .await;
+        c.h.send(Command::AutoPause).unwrap();
+        let s = wait_for(&c.h, 500, |s| s.state == PlayState::Paused).await;
+        let at_pause = s.position;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let frozen = c.h.snapshot();
+        assert!(
+            (frozen.position - at_pause) < Duration::from_millis(120),
+            "position moved during outage pause: {at_pause:?} -> {:?}",
+            frozen.position
+        );
+        c.h.send(Command::ResyncAfterReturn).unwrap();
+        let s3 = wait_for(&c.h, 1500, |s| {
+            s.state == PlayState::Playing && s.position > at_pause
+        })
+        .await;
+        assert_eq!(s3.current.as_ref().map(|e| e.id), Some(1));
+        assert!(
+            s3.position >= at_pause,
+            "resync restarted from zero: {:?} < {at_pause:?}",
+            s3.position
+        );
+        c.h.send(Command::Stop).unwrap();
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn seek_during_chain_window_does_not_stall() {
+        // #2: a Replace inside the chain window discards the queued job;
+        // the stale `chained` id used to block auto-advance forever.
+        struct SlowFetcher;
+        impl Fetcher for SlowFetcher {
+            fn fetch(
+                &self,
+                track: Track,
+            ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>> {
+                let secs = track.duration.as_secs_f64();
+                Box::pin(async move {
+                    if track.id == "t2" {
+                        // Land after the seek below so the chain has fired.
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    Ok(tone_wav_file(secs))
+                })
+            }
+        }
+        let settings = AudioSettings::new(false, 128);
+        let (b, t) = AudioBackend::spawn(settings.clone(), 100, |_| true).unwrap();
+        let (h, _task) = Player::spawn_with(
+            Arc::new(SlowFetcher),
+            b.clone(),
+            100,
+            settings,
+            Duration::from_millis(50),
+        );
+        h.send(Command::Play {
+            tracks: vec![ttrack(1, 1.2), ttrack(2, 1.2)],
+            start: 0,
+        })
+        .unwrap();
+        // t1 starts ~immediately; t2's fetch lands ~350 ms later and is
+        // chained on a following tick. Seek at ~800 ms: inside the chain
+        // window, before t1 runs out (1.2 s).
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        h.send(Command::Seek { secs: 0.2 }).unwrap();
+        // Without the fix the queue stalls here (stale chained={2} blocks
+        // the run-out guard). With it, t1 runs out ~1 s after the seek and
+        // t2 (already prefetched) takes over.
+        let s = wait_for(&h, 4000, |s| s.current.as_ref().map(|e| e.id) == Some(2)).await;
+        assert_eq!(
+            s.current.as_ref().map(|e| e.id),
+            Some(2),
+            "queue stalled after a seek inside the chain window"
+        );
+        h.send(Command::Stop).unwrap();
+        t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exhaustion_parks_the_pacer() {
+        // #5: the natural run-out path must park the pacer like stop_now.
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 0.25)],
+            start: 0,
+        })
+        .unwrap();
+        // Wait for actual playback first: the *initial* snapshot is also
+        // Stopped, so testing for it straight away would race the start.
+        wait_for(&c.h, 1500, |s| {
+            s.state == PlayState::Playing && s.position > Duration::from_millis(50)
+        })
+        .await;
+        wait_for(&c.h, 2500, |s| s.state == PlayState::Stopped).await;
+        tokio::time::sleep(Duration::from_millis(150)).await; // park takes effect
+        let (sent1, _, _) = c._b.stats();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (sent2, _, _) = c._b.stats();
+        assert_eq!(
+            sent1, sent2,
+            "pacer still running after exhaustion: {sent1} -> {sent2}"
+        );
         c.t.shutdown();
     }
 }
