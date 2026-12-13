@@ -97,17 +97,24 @@ impl Config {
             _ => ChannelTarget::Name("Music".into()),
         };
         let ts_nickname = optional("TS_NICKNAME").unwrap_or_else(|| "Quark".into());
-        let ts_identity_path = PathBuf::from(
-            optional("TS_IDENTITY_PATH").unwrap_or_else(|| "data/identity.json".into()),
-        );
+        let data_dir = PathBuf::from(optional("DATA_DIR").unwrap_or_else(|| "data".into()));
+        // Identity and state live under DATA_DIR unless explicitly
+        // overridden: they used to hardcode "data/" regardless of DATA_DIR,
+        // so inside the container (WORKDIR /data) state landed in
+        // /data/data/… while the README promised ./data (#17).
+        let ts_identity_path = match optional("TS_IDENTITY_PATH") {
+            Some(p) => PathBuf::from(p),
+            None => data_dir.join("identity.json"),
+        };
         let ts_query_url = optional("TS_QUERY_URL").filter(|s| !s.is_empty());
         let ts_query_api_key = optional("TS_QUERY_API_KEY").filter(|s| !s.is_empty());
 
         let web_bind = optional("WEB_BIND").unwrap_or_else(|| "0.0.0.0:8080".into());
         let web_password = required("WEB_PASSWORD").context("WEB_PASSWORD is required")?;
-        let state_path = std::path::PathBuf::from(
-            optional("STATE_PATH").unwrap_or_else(|| "data/state.json".into()),
-        );
+        let state_path = match optional("STATE_PATH") {
+            Some(p) => PathBuf::from(p),
+            None => data_dir.join("state.json"),
+        };
         let web_public_url = optional("WEB_PUBLIC_URL");
 
         let idle_grace_secs = parse_or("IDLE_GRACE_SECS", 60)?;
@@ -149,8 +156,6 @@ impl Config {
                  (TeamSpeak WebQuery endpoint + API key)"
             );
         }
-
-        let data_dir = PathBuf::from(optional("DATA_DIR").unwrap_or_else(|| "data".into()));
 
         Ok(Self {
             jellyfin_url,
@@ -336,5 +341,29 @@ mod tests {
             ChannelTarget::Name("Music".into())
         );
         assert!(channel_target_of("-1").is_err(), "negative id must fail fast");
+    }
+
+    #[test]
+    fn identity_and_state_default_under_data_dir() {
+        // from_env reads the process environment; no other test in this
+        // binary reads env, so setting it here is safe (2024 edition:
+        // set_var is `unsafe` because env is process-global).
+        unsafe {
+            std::env::set_var("JELLYFIN_URL", "http://jf.test");
+            std::env::set_var("JELLYFIN_API_KEY", "test-key");
+            std::env::set_var("WEB_PASSWORD", "test-password");
+            std::env::set_var("TS_QUERY_URL", "http://wq.test");
+            std::env::set_var("TS_QUERY_API_KEY", "test-query-key");
+            std::env::set_var("DATA_DIR", "/srv/quark-test-data");
+            std::env::remove_var("TS_IDENTITY_PATH");
+            std::env::remove_var("STATE_PATH");
+        }
+        let c = Config::from_env().unwrap();
+        assert_eq!(c.data_dir, PathBuf::from("/srv/quark-test-data"));
+        assert_eq!(
+            c.ts_identity_path,
+            PathBuf::from("/srv/quark-test-data/identity.json")
+        );
+        assert_eq!(c.state_path, PathBuf::from("/srv/quark-test-data/state.json"));
     }
 }

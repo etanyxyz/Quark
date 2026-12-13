@@ -12,9 +12,15 @@ services:
     container_name: quark
     restart: unless-stopped
     env_file: ../.env
+    environment:
+      # Absolute so state/identity land directly in /data (host ./data)
+      # instead of /data/data under WORKDIR (#17). Overrides env_file.
+      - DATA_DIR=/data
     ports:
       - "8080:8080"
     volumes:
+      # The container runs as uid 1000: make sure the host dir is writable
+      # by it (chown 1000:1000 data) on first setup.
       - ../data:/data
     # Lets the bot reach services running on the docker host itself via
     # host.docker.internal (Jellyfin/TeamSpeak on the same machine).

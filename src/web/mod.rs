@@ -165,6 +165,7 @@ pub async fn spawn(
         .route("/api/status", get(api::status))
         .route("/api/queue", get(api::queue).post(api::queue_add))
         .route("/api/queue/{index}", axum::routing::delete(api::queue_del))
+        .route("/api/queue/id/{entry_id}", axum::routing::delete(api::queue_del_id))
         .route("/api/queue/move", post(api::queue_move))
         .route("/api/queue/clear", post(api::queue_clear))
         .route("/api/player/{action}", post(api::player_action))

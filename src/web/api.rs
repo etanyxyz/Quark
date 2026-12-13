@@ -6,7 +6,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -96,6 +96,25 @@ async fn cmd(st: &WebState, c: Command) -> Response {
 
 // ---------- player ----------
 
+/// Fan-out cap for ids[] in queue/play requests — consistent with the
+/// playlist endpoints, so a stale UI cannot fire unbounded parallel
+/// Jellyfin lookups (#18).
+const MAX_IDS: usize = 1000;
+/// Parallel Jellyfin track lookups per fetch_tracks fan-out (#18).
+const FETCH_CONCURRENCY: usize = 16;
+
+/// Extract `ids[]` with required + cap validation.
+fn bounded_ids(v: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = v.get("ids").and_then(Value::as_array) else {
+        return Err("ids[] required".into());
+    };
+    let ids: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    if ids.is_empty() || ids.len() > MAX_IDS {
+        return Err(format!("ids[] must be 1..={MAX_IDS}"));
+    }
+    Ok(ids)
+}
+
 pub(crate) async fn player_action(
     State(st): State<WebState>,
     Path(action): Path<String>,
@@ -104,11 +123,10 @@ pub(crate) async fn player_action(
     // "play" consumes {ids[], start?}; the others take no body.
     if action == "play" {
         let Json(v) = body.unwrap_or_else(|_| Json(Value::Null));
-        let Some(ids) = v.get("ids").and_then(Value::as_array) else {
-            return err(StatusCode::BAD_REQUEST, "ids[] required");
+        let ids = match bounded_ids(&v) {
+            Ok(ids) => ids,
+            Err(m) => return err(StatusCode::BAD_REQUEST, m),
         };
-        let ids: Vec<String> =
-            ids.iter().filter_map(Value::as_str).map(str::to_owned).collect();
         let start = v.get("start").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(0);
         let tracks = match fetch_tracks(&st, &ids).await {
             Ok(t) => t,
@@ -224,10 +242,10 @@ pub(crate) async fn queue_add(
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Json(v) = body.unwrap_or_else(|_| Json(json!({})));
-    let Some(ids) = v.get("ids").and_then(Value::as_array) else {
-        return err(StatusCode::BAD_REQUEST, "ids[] required");
+    let ids = match bounded_ids(&v) {
+        Ok(ids) => ids,
+        Err(m) => return err(StatusCode::BAD_REQUEST, m),
     };
-    let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_owned).collect();
     let where_ = v.get("where").and_then(Value::as_str).unwrap_or("end");
     let tracks = match fetch_tracks(&st, &ids).await {
         Ok(t) => t,
@@ -245,6 +263,9 @@ pub(crate) async fn queue_add(
     cmd(&st, Command::Enqueue { tracks, mode: p }).await
 }
 
+/// Delete by queue index — kept as a fallback for stale clients. The UI
+/// uses the id route below: an index resolved from a snapshot can already
+/// be stale by the time the command lands (#20).
 pub(crate) async fn queue_del(
     State(st): State<WebState>,
     Path(index): Path<usize>,
@@ -257,21 +278,42 @@ pub(crate) async fn queue_del(
     cmd(&st, Command::Remove { id }).await
 }
 
+/// Delete by queue entry id — authoritative, no snapshot race (#20).
+pub(crate) async fn queue_del_id(
+    State(st): State<WebState>,
+    Path(id): Path<u64>,
+) -> Response {
+    cmd(&st, Command::Remove { id }).await
+}
+
 #[derive(Deserialize)]
 pub(crate) struct MoveBody {
-    from: usize,
+    /// Index fallback for stale clients; `id` wins when present (#20).
+    #[serde(default)]
+    from: Option<usize>,
     to: usize,
+    /// Queue entry id from the UI's current snapshot — authoritative.
+    #[serde(default)]
+    id: Option<u64>,
 }
 
 pub(crate) async fn queue_move(
     State(st): State<WebState>,
     Json(body): Json<MoveBody>,
 ) -> Response {
-    let s = st.player.snapshot();
-    let Some(entry) = s.queue.get(body.from) else {
-        return err(StatusCode::NOT_FOUND, "no such from index");
+    let id = match body.id {
+        Some(id) => id,
+        None => {
+            let Some(from) = body.from else {
+                return err(StatusCode::BAD_REQUEST, "id or from required");
+            };
+            let s = st.player.snapshot();
+            let Some(entry) = s.queue.get(from) else {
+                return err(StatusCode::NOT_FOUND, "no such from index");
+            };
+            entry.id
+        }
     };
-    let id = entry.id;
     cmd(&st, Command::Move { id, to: body.to }).await
 }
 
@@ -472,7 +514,7 @@ pub(crate) async fn playlists_create(
     if name.is_empty() || name.chars().count() > 200 {
         return err(StatusCode::BAD_REQUEST, "name must be 1..=200 characters");
     }
-    if body.ids.len() > 1000 {
+    if body.ids.len() > MAX_IDS {
         return err(StatusCode::BAD_REQUEST, "too many ids");
     }
     match st.jf.create_playlist(name, &body.ids).await {
@@ -491,8 +533,8 @@ pub(crate) async fn playlist_add(
     Path(id): Path<String>,
     Json(body): Json<IdsBody>,
 ) -> Response {
-    if body.ids.is_empty() || body.ids.len() > 1000 {
-        return err(StatusCode::BAD_REQUEST, "ids[] must be 1..=1000");
+    if body.ids.is_empty() || body.ids.len() > MAX_IDS {
+        return err(StatusCode::BAD_REQUEST, format!("ids[] must be 1..={MAX_IDS}"));
     }
     match st.jf.playlist_add(&id, &body.ids).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -510,8 +552,8 @@ pub(crate) async fn playlist_remove(
     Path(id): Path<String>,
     Json(body): Json<EntryIdsBody>,
 ) -> Response {
-    if body.entry_ids.is_empty() || body.entry_ids.len() > 1000 {
-        return err(StatusCode::BAD_REQUEST, "entry_ids[] must be 1..=1000");
+    if body.entry_ids.is_empty() || body.entry_ids.len() > MAX_IDS {
+        return err(StatusCode::BAD_REQUEST, format!("entry_ids[] must be 1..={MAX_IDS}"));
     }
     match st.jf.playlist_remove(&id, &body.entry_ids).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -628,10 +670,44 @@ pub(crate) async fn bot_action(
 /// Resolve Jellyfin ids to tracks, keeping input order; missing ones are
 /// skipped (a stale UI must not fail the whole request).
 async fn fetch_tracks(st: &WebState, ids: &[String]) -> anyhow::Result<Vec<Track>> {
-    let futs = ids.iter().map(|id| {
-        let jf = std::sync::Arc::clone(&st.jf);
-        let id = id.clone();
-        async move { jf.track(&id).await.ok() }
-    });
-    Ok(join_all(futs).await.into_iter().flatten().collect())
+    // Collected into a Vec first: a lazy map iterator of async blocks trips
+    // rustc's "FnOnce is not general enough" HRTB error once it flows into
+    // axum's Handler bounds through these handlers (#18 work).
+    let futs: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let jf = std::sync::Arc::clone(&st.jf);
+            let id = id.clone();
+            async move { jf.track(&id).await.ok() }
+        })
+        .collect();
+    // Bounded parallelism (#18); buffer_unordered yields in input order,
+    // so "keep input order, skip missing ids" still holds.
+    let resolved = stream::iter(futs)
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    Ok(resolved.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_ids_caps_fan_out() {
+        assert!(bounded_ids(&json!({})).is_err(), "missing ids[]");
+        assert!(bounded_ids(&json!({ "ids": "a" })).is_err(), "not an array");
+        assert!(bounded_ids(&json!({ "ids": [] })).is_err(), "empty");
+        // Non-string entries are filtered out, order kept.
+        let ok = json!({ "ids": ["a", 5, null, "b"] });
+        assert_eq!(
+            bounded_ids(&ok).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        let at_cap: Vec<String> = (0..MAX_IDS).map(|i| i.to_string()).collect();
+        assert_eq!(bounded_ids(&json!({ "ids": at_cap })).unwrap().len(), MAX_IDS);
+        let over: Vec<String> = (0..=MAX_IDS).map(|i| i.to_string()).collect();
+        assert!(bounded_ids(&json!({ "ids": over })).is_err(), "over cap");
+    }
 }

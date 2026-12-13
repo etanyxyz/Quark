@@ -291,24 +291,26 @@ function renderQueue(s) {
     const play = iconBtn("mini", "play", "Play now");
     play.onclick = () => api("/api/player/play", { ids: [t.id], start: i });
     const up = iconBtn("mini ghost", "up", "Move up");
-    up.onclick = () => i > 0 && api("/api/queue/move", { from: i, to: i - 1 });
+    up.onclick = () => i > 0 && api("/api/queue/move", { id: e.id, to: i - 1 });
     const down = iconBtn("mini ghost", "down", "Move down");
-    down.onclick = () => i < s.queue.length - 1 && api("/api/queue/move", { from: i, to: i + 1 });
+    down.onclick = () => i < s.queue.length - 1 && api("/api/queue/move", { id: e.id, to: i + 1 });
     const rm = iconBtn("mini ghost", "x", "Remove");
-    rm.onclick = () => fetch("/api/queue/" + i, { method: "DELETE" })
+    rm.onclick = () => fetch("/api/queue/id/" + e.id, { method: "DELETE" })
       .then(async (r) => { if (!r.ok) toast((await r.json().catch(() => ({}))).error || "remove failed"); });
     const pl = iconBtn("mini ghost", "playlist", "Add to playlist");
     pl.onclick = () => addToPlaylistPicker([t.id]);
     acts.append(play, up, down, pl, rm);
     li.appendChild(acts);
-    li.ondragstart = (ev) => { dragging = true; ev.dataTransfer.setData("text/plain", String(i)); };
+    // Drag carries the entry id (not the index): indices go stale between
+    // dragstart and drop when SSE re-renders the queue (#20).
+    li.ondragstart = (ev) => { dragging = true; ev.dataTransfer.setData("text/plain", String(e.id)); };
     li.ondragend = () => { dragging = false; };
     li.ondragover = (ev) => ev.preventDefault();
     li.ondrop = (ev) => {
       ev.preventDefault();
-      const from = Number(ev.dataTransfer.getData("text/plain"));
+      const srcId = Number(ev.dataTransfer.getData("text/plain"));
       dragging = false;
-      if (from !== i) api("/api/queue/move", { from, to: i });
+      if (srcId !== e.id) api("/api/queue/move", { id: srcId, to: i });
     };
     ol.appendChild(li);
   });

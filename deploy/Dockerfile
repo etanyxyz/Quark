@@ -15,6 +15,11 @@ FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/quark /usr/local/bin/quark
+# Run as non-root; uid 1000 matches the typical host user that owns the
+# ../data bind mount (see compose). Anonymous volumes inherit this
+# ownership (#17).
+RUN mkdir -p /data && chown 1000:1000 /data
 WORKDIR /data
 VOLUME ["/data"]
+USER 1000:1000
 ENTRYPOINT ["quark"]
