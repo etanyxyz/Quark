@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct PcmRing {
     buf: UnsafeCell<Vec<f32>>,
-    mask: usize,          // capacity - 1
+    mask: usize, // capacity - 1
     /// Next sample to be written (producer).
     tail: AtomicUsize,
     /// Next sample to be read (consumer).
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn drain_skips_queued() {
         let r = PcmRing::new(16);
-        r.push(&vec![2f32; 20]);
+        r.push(&[2f32; 20]);
         assert_eq!(r.drain(), 20);
         assert_eq!(r.len(), 0);
     }
@@ -188,7 +188,7 @@ mod tests {
         let rc = Arc::clone(&r);
         let prod = std::thread::spawn(move || {
             let mut i = 0u32;
-            let mut chunk = vec![0f32; 40];
+            let mut chunk = [0f32; 40];
             while i < total {
                 for c in chunk.iter_mut() {
                     *c = i as f32;

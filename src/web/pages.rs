@@ -2,7 +2,7 @@
 
 use axum::{
     extract::Path,
-    http::{header::CONTENT_TYPE, StatusCode},
+    http::{StatusCode, header::CONTENT_TYPE},
     response::{Html, IntoResponse, Response},
 };
 

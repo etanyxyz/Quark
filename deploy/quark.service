@@ -13,6 +13,15 @@ Restart=on-failure
 RestartSec=5
 # Clean state save on stop (SIGTERM is handled).
 TimeoutStopSec=20
+# Hardening (IMP-05): a network daemon that needs no privilege changes and
+# writes only to its data dir. If DATA_DIR in .env points elsewhere, update
+# ReadWritePaths to match.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/quark/data
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

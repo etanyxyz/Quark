@@ -9,8 +9,8 @@
 
 mod tscommon;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -39,9 +39,8 @@ macro_rules! say {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        "info,tsclientlib=warn,tsproto=warn,ts_bookkeeping=warn".into()
-    });
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,tsclientlib=warn,tsproto=warn,ts_bookkeeping=warn".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
     dotenvy::dotenv().ok();
     let cfg = Config::from_env()?;
@@ -64,10 +63,7 @@ async fn main() -> Result<()> {
         .take(2)
         .collect();
     anyhow::ensure!(tracks.len() == 2, "need two tracks");
-    say!(
-        "GATE-tracks {:?} + {:?}",
-        tracks[0].title, tracks[1].title
-    );
+    say!("GATE-tracks {:?} + {:?}", tracks[0].title, tracks[1].title);
     // PREWARM=1: read both originals once so the Jellyfin page cache is hot
     // before the timed gate windows. Cold hi-res FLAC reads (disk-bound,
     // ~70 s per 180 MB track) would otherwise masquerade as pipeline failures.
@@ -100,7 +96,9 @@ async fn main() -> Result<()> {
             }
             true
         })?;
-    let fetcher = Arc::new(JellyfinFetcher { jf: Arc::clone(&jf) });
+    let fetcher = Arc::new(JellyfinFetcher {
+        jf: Arc::clone(&jf),
+    });
     let (player, _ptask): (PlayerHandle, _) =
         Player::spawn(fetcher, backend.clone(), vol, settings.clone());
 
@@ -112,7 +110,10 @@ async fn main() -> Result<()> {
     match cfg.presence_mode {
         PresenceMode::Query => {
             let url = cfg.ts_query_url.clone().context("TS_QUERY_URL required")?;
-            let key = cfg.ts_query_api_key.clone().context("TS_QUERY_API_KEY required")?;
+            let key = cfg
+                .ts_query_api_key
+                .clone()
+                .context("TS_QUERY_API_KEY required")?;
             let wq = Arc::new(WebQuery::new(&url, &key).with_bot_nick(&cfg.ts_nickname));
             chat_wq = Some(Arc::clone(&wq));
             up_rx = spawn_presence(
@@ -123,12 +124,8 @@ async fn main() -> Result<()> {
                 Duration::from_secs(5),
                 own_rx,
                 match &cfg.ts_channel {
-                    quark::config::ChannelTarget::Name(n) => {
-                        quark::ts::ChannelSel::Name(n.clone())
-                    }
-                    quark::config::ChannelTarget::Id(i) => {
-                        quark::ts::ChannelSel::Cid(*i as u64)
-                    }
+                    quark::config::ChannelTarget::Name(n) => quark::ts::ChannelSel::Name(n.clone()),
+                    quark::config::ChannelTarget::Id(i) => quark::ts::ChannelSel::Cid(*i as u64),
                 },
             );
             _up_keep = None;
@@ -141,7 +138,9 @@ async fn main() -> Result<()> {
         }
     }
     let identity = load_or_create_identity(
-        cfg.ts_identity_path.to_str().context("identity path not utf-8")?,
+        cfg.ts_identity_path
+            .to_str()
+            .context("identity path not utf-8")?,
     )?;
     // Chat commands (PLAN Phase 7): the worker holds the player + Jellyfin,
     // the supervisor ferries messages/commands over the live connection.
@@ -168,7 +167,10 @@ async fn main() -> Result<()> {
         Ok(Some(st)) => {
             tracing::info!(
                 "persist: restoring {} track(s), current #{}, pos {:.1}s, was_playing={}",
-                st.queue.len(), st.current, st.position, st.was_playing
+                st.queue.len(),
+                st.current,
+                st.position,
+                st.was_playing
             );
             quark::persist::apply(&player, st)?;
         }
@@ -258,22 +260,35 @@ async fn main() -> Result<()> {
         }
         ticks += 1;
         let s = player.snapshot();
-        if ticks % 10 == 0
+        if ticks.is_multiple_of(10)
             && s.connection == quark::player::ConnStatus::Connected
             && s.state != PlayState::Stopped
         {
             say!(
                 "GATE-alive state={:?} pos={:?} q={} t={:?}",
-                s.state, s.position, s.queue.len(), started.elapsed()
+                s.state,
+                s.position,
+                s.queue.len(),
+                started.elapsed()
             );
         }
         if s.connection != prev_conn {
-            link_up.store(s.connection == quark::player::ConnStatus::Connected, Ordering::Relaxed);
-            say!("GATE-conn {prev_conn:?} -> {:?} t={:?}", s.connection, started.elapsed());
+            link_up.store(
+                s.connection == quark::player::ConnStatus::Connected,
+                Ordering::Relaxed,
+            );
+            say!(
+                "GATE-conn {prev_conn:?} -> {:?} t={:?}",
+                s.connection,
+                started.elapsed()
+            );
             if s.connection == quark::player::ConnStatus::Connected {
                 ever_connected = true;
                 if !played {
-                    player.send(Command::Play { tracks: tracks.clone(), start: 0 })?;
+                    player.send(Command::Play {
+                        tracks: tracks.clone(),
+                        start: 0,
+                    })?;
                     played = true;
                     say!("GATE-play-sent t={:?}", started.elapsed());
                 }
@@ -290,10 +305,18 @@ async fn main() -> Result<()> {
         // pause/resume cycle in a run gets logged, not just the first.
         if ever_connected && s.connection == quark::player::ConnStatus::Connected {
             if s.state == PlayState::Paused && prev_state != PlayState::Paused {
-                say!("GATE-autopaused pos={:?} t={:?}", s.position, started.elapsed());
+                say!(
+                    "GATE-autopaused pos={:?} t={:?}",
+                    s.position,
+                    started.elapsed()
+                );
             }
             if prev_state == PlayState::Paused && s.state == PlayState::Playing {
-                say!("GATE-resumed pos={:?} t={:?}", s.position, started.elapsed());
+                say!(
+                    "GATE-resumed pos={:?} t={:?}",
+                    s.position,
+                    started.elapsed()
+                );
             }
         }
         prev_state = s.state;
@@ -302,14 +325,16 @@ async fn main() -> Result<()> {
     // --- clean shutdown ---
     say!("GATE-shutdown-requested t={:?}", started.elapsed());
     sup.shutdown();
-    let stopped =
-        tokio::time::timeout(Duration::from_secs(10), sup_task).await.map(|r| r.is_ok());
+    let stopped = tokio::time::timeout(Duration::from_secs(10), sup_task)
+        .await
+        .map(|r| r.is_ok());
     say!("GATE-supervisor-task-done ok={stopped:?}");
     drop(player);
     let stats = threads.shutdown();
     say!(
         "GATE-clean-shutdown packets_sent={} underrun_frames={}",
-        stats.sent, stats.underrun_frames
+        stats.sent,
+        stats.underrun_frames
     );
     Ok(())
 }

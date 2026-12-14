@@ -285,10 +285,9 @@ mod tests {
 
     #[test]
     fn own_image_tag_wins_over_album() {
-        let item: ItemDto = serde_json::from_str(
-            r#"{"Id":"t1","Name":"x","ImageTags":{"Primary":"tag1"}}"#,
-        )
-        .unwrap();
+        let item: ItemDto =
+            serde_json::from_str(r#"{"Id":"t1","Name":"x","ImageTags":{"Primary":"tag1"}}"#)
+                .unwrap();
         assert_eq!(Track::from_dto(&item).cover_item_id.as_deref(), Some("t1"));
     }
 

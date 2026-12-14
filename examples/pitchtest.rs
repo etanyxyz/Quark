@@ -23,7 +23,7 @@ use quark::audio::pacer::{self, PacerControls};
 use quark::audio::ring::PcmRing;
 use quark::audio::source::{self, EncodedFile};
 
-use tscommon::{Args, StreamExt, load_or_create_identity, wait_init};
+use tscommon::{Args, load_or_create_identity, wait_init};
 
 struct Opts {
     rate: u32,
@@ -79,7 +79,11 @@ async fn main() -> Result<()> {
     println!("codec: {}", if o.music { "music(5)" } else { "voice(4)" });
 
     let wav = tone_wav(o.rate, args.seconds as f64 + 3.0 + o.start, o.freq);
-    let file = EncodedFile { data: wav.into(), ext: Some("wav".into()), transcoded: false };
+    let file = EncodedFile {
+        data: wav.into(),
+        ext: Some("wav".into()),
+        transcoded: false,
+    };
 
     let id = load_or_create_identity(&args.identity)?;
     let mut con = tscommon::connect(&args, id)?;
@@ -93,28 +97,36 @@ async fn main() -> Result<()> {
     // whisper=true keeps the requested test bitrate unclamped (the pacer only
     // reads the bitrate; the whisper flag itself is unused by this example).
     let settings = quark::audio::settings::AudioSettings::new(true, o.bitrate / 1000);
-    let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, settings, move |pkt| {
-        ptx.send(pkt.to_vec()).is_ok()
-    });
+    let pacer_h = pacer::spawn(
+        Arc::clone(&ring),
+        controls.clone(),
+        enc,
+        settings,
+        move |pkt| ptx.send(pkt.to_vec()).is_ok(),
+    );
     let rc = Arc::clone(&ring);
     let dstop = Arc::clone(&dec_stop);
-    let decoder_h = std::thread::spawn(move || match source::decode_to_ring(&file, o.start, &rc, &dstop)
-    {
-        Ok(s) => {
-            println!("decoded {} frames", s.frames);
-            s.frames
-        }
-        Err(e) => {
-            println!("DECODE FAIL: {e}");
-            0
-        }
-    });
+    let decoder_h =
+        std::thread::spawn(
+            move || match source::decode_to_ring(&file, o.start, &rc, &dstop) {
+                Ok(s) => {
+                    println!("decoded {} frames", s.frames);
+                    s.frames
+                }
+                Err(e) => {
+                    println!("DECODE FAIL: {e}");
+                    0
+                }
+            },
+        );
 
     let started = std::time::Instant::now();
     let deadline = Duration::from_secs(args.seconds);
     let mut sent = 0u64;
     loop {
-        let events = con.events().try_for_each(|_e| future::ready(Ok::<(), tsclientlib::Error>(())));
+        let events = con
+            .events()
+            .try_for_each(|_e| future::ready(Ok::<(), tsclientlib::Error>(())));
         tokio::select! {
             p = prx.recv() => match p {
                 Some(bytes) => {

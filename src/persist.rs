@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::jellyfin::Jellyfin;
 use crate::jellyfin::models::Track;
-use crate::player::{PlayerHandle, PlayState, RepeatMode, Snapshot};
+use crate::player::{PlayState, PlayerHandle, RepeatMode, Snapshot};
 
 const VERSION: u32 = 1;
 /// Minimum interval between debounced writes once something changed.
@@ -152,7 +152,10 @@ fn from_snapshot(s: &Snapshot) -> SavedState {
         history: s
             .history
             .iter()
-            .map(|h| SavedHistory { track: SavedTrack::from(&h.track), at: h.at })
+            .map(|h| SavedHistory {
+                track: SavedTrack::from(&h.track),
+                at: h.at,
+            })
             .collect(),
     }
 }
@@ -218,7 +221,11 @@ pub async fn load(jf: &Jellyfin, path: &Path) -> Result<Option<SavedState>> {
                 kept.push(SavedTrack::from(&fresh));
             }
             Err(_) => {
-                tracing::warn!("persist: dropping track {} {:?} (gone from Jellyfin)", t.id, t.title);
+                tracing::warn!(
+                    "persist: dropping track {} {:?} (gone from Jellyfin)",
+                    t.id,
+                    t.title
+                );
                 missing += 1;
             }
         }
@@ -281,10 +288,8 @@ fn spawn_watcher_debounced(
                 if !snap.queue.is_empty() {
                     established = true;
                 }
-                if established {
-                    if let Err(e) = write_atomic(&path, &from_snapshot(&snap)) {
-                        tracing::warn!("persist: save failed: {e:#}");
-                    }
+                if established && let Err(e) = write_atomic(&path, &from_snapshot(&snap)) {
+                    tracing::warn!("persist: save failed: {e:#}");
                 }
                 dirty = false;
                 last_write = std::time::Instant::now();
@@ -312,7 +317,10 @@ pub fn apply(player: &PlayerHandle, mut st: SavedState) -> Result<()> {
     let (whisper, bitrate_kbps) = (st.whisper, st.bitrate_kbps);
     let history = std::mem::take(&mut st.history)
         .into_iter()
-        .map(|h| crate::player::HistoryEntry { track: h.track.into_track(), at: h.at })
+        .map(|h| crate::player::HistoryEntry {
+            track: h.track.into_track(),
+            at: h.at,
+        })
         .collect();
     let (tracks, index, position, volume, shuffle, repeat, was_playing) = restore_parts(st);
     player.send(crate::player::Command::Restore {
@@ -355,11 +363,20 @@ mod tests {
     fn snapshot_to_state_and_back() {
         let s = Snapshot {
             state: PlayState::Playing,
-            current: Some(QueueEntry { id: 2, track: track("x", "X") }),
+            current: Some(QueueEntry {
+                id: 2,
+                track: track("x", "X"),
+            }),
             position: Duration::from_secs_f64(61.5),
             queue: vec![
-                QueueEntry { id: 1, track: track("a", "A") },
-                QueueEntry { id: 2, track: track("x", "X") },
+                QueueEntry {
+                    id: 1,
+                    track: track("a", "A"),
+                },
+                QueueEntry {
+                    id: 2,
+                    track: track("x", "X"),
+                },
             ],
             shuffle: true,
             repeat: RepeatMode::One,
@@ -382,7 +399,10 @@ mod tests {
         assert_eq!(st.bitrate_kbps, 256);
 
         let (tracks, index, pos, vol, sh, rep, playing) = restore_parts(st.clone());
-        assert_eq!((tracks.len(), index, vol, sh, rep, playing), (2, 1, 42, true, RepeatMode::One, true));
+        assert_eq!(
+            (tracks.len(), index, vol, sh, rep, playing),
+            (2, 1, 42, true, RepeatMode::One, true)
+        );
         assert_eq!(pos, 61.5);
 
         // JSON round-trip keeps everything.
@@ -409,7 +429,10 @@ mod tests {
             was_playing: false,
             whisper: false,
             bitrate_kbps: 128,
-            history: vec![SavedHistory { track: SavedTrack::from(&track("h", "H")), at: 42 }],
+            history: vec![SavedHistory {
+                track: SavedTrack::from(&track("h", "H")),
+                at: 42,
+            }],
         };
         write_atomic(&path, &st).unwrap();
         let raw: SavedState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -417,7 +440,10 @@ mod tests {
         assert_eq!(raw.history.len(), 1);
         assert_eq!(raw.history[0].track.id, "h");
         assert_eq!(raw.history[0].at, 42);
-        assert!(!path.with_extension("json.tmp").exists(), "tmp must be renamed away");
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "tmp must be renamed away"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -457,7 +483,11 @@ mod tests {
             &self,
             track: Track,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<crate::audio::source::EncodedFile>> + Send + '_>,
+            Box<
+                dyn std::future::Future<Output = Result<crate::audio::source::EncodedFile>>
+                    + Send
+                    + '_,
+            >,
         > {
             let secs = track.duration.as_secs_f64();
             Box::pin(async move { Ok(crate::player::backend::tone_wav_file(secs)) })
@@ -519,7 +549,10 @@ mod tests {
         while player.snapshot().queue.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(!player.snapshot().queue.is_empty(), "queue never became non-empty");
+        assert!(
+            !player.snapshot().queue.is_empty(),
+            "queue never became non-empty"
+        );
 
         player.send(crate::player::Command::Clear).unwrap();
         let mut persisted_empty = false;

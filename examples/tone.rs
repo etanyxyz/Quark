@@ -31,12 +31,9 @@ async fn main() -> Result<()> {
     let mut con = tscommon::connect(&args, id)?;
     wait_init(&mut con).await?;
 
-    let mut encoder = audiopus::coder::Encoder::new(
-        SampleRate::Hz48000,
-        Channels::Stereo,
-        Application::Audio,
-    )
-    .expect("opus encoder");
+    let _encoder =
+        audiopus::coder::Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
+            .expect("opus encoder");
 
     let total_frames = (args.seconds * 1000 / FRAME_MS) as usize;
 
@@ -45,7 +42,7 @@ async fn main() -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<tsproto_packets::packets::OutPacket>(8);
     let (freq, seconds) = (args.freq, args.seconds);
     tokio::spawn(async move {
-        let mut enc = audiopus::coder::Encoder::new(
+        let enc = audiopus::coder::Encoder::new(
             SampleRate::Hz48000,
             Channels::Stereo,
             Application::Audio,
@@ -74,7 +71,7 @@ async fn main() -> Result<()> {
                         codec: CodecType::OpusVoice,
                         data: &out[..n],
                     });
-                    if tx.send(packet.into()).await.is_err() {
+                    if tx.send(packet).await.is_err() {
                         break;
                     }
                 }
@@ -87,7 +84,7 @@ async fn main() -> Result<()> {
             codec: CodecType::OpusVoice,
             data: &[],
         });
-        let _ = tx.send(last.into()).await;
+        let _ = tx.send(last).await;
     });
 
     // Consumer loop: drain events, forward packets (pattern from the audio
@@ -116,10 +113,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!(
-        "TONE DONE sent={sent} frames over {:.1?}",
-        start.elapsed()
-    );
+    println!("TONE DONE sent={sent} frames over {:.1?}", start.elapsed());
     con.disconnect(tsclientlib::DisconnectOptions::new())?;
     let _ = con.events().next().await; // let the disconnect flush
     Ok(())

@@ -16,8 +16,10 @@ use tscommon::{Args, wait_init};
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "warn,chat=info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,chat=info".into()),
+        )
         .init();
     let args = Args::parse("ChatBot1")?;
     let token = format!("phase1-{}", std::process::id());
@@ -33,7 +35,9 @@ async fn main() -> Result<()> {
     let mut tx = tscommon::connect_retry(&args, "data/chat-a.json", 5).await?;
     wait_init(&mut tx).await?;
 
-    let cmd = tx.get_state()?.send_message(tsclientlib::MessageTarget::Channel, &token);
+    let cmd = tx
+        .get_state()?
+        .send_message(tsclientlib::MessageTarget::Channel, &token);
     cmd.send_with_result(&mut tx)?;
     tracing::info!("sent channel message {token:?}");
 

@@ -79,15 +79,15 @@ impl Config {
     /// Load from the process environment (a `.env` file should already be
     /// applied via [`dotenvy::dotenv`] by the caller).
     pub fn from_env() -> Result<Self> {
-        let jellyfin_url = required("JELLYFIN_URL")?
-            .trim_end_matches('/')
-            .to_string();
+        let jellyfin_url = required("JELLYFIN_URL")?.trim_end_matches('/').to_string();
 
         let jellyfin_api_key = optional("JELLYFIN_API_KEY");
         let jellyfin_username = optional("JELLYFIN_USERNAME");
         let jellyfin_password = optional("JELLYFIN_PASSWORD");
         if jellyfin_api_key.is_none() && jellyfin_username.is_none() {
-            anyhow::bail!("either JELLYFIN_API_KEY or JELLYFIN_USERNAME + JELLYFIN_PASSWORD must be set");
+            anyhow::bail!(
+                "either JELLYFIN_API_KEY or JELLYFIN_USERNAME + JELLYFIN_PASSWORD must be set"
+            );
         }
 
         let ts_host = optional("TS_HOST").unwrap_or_else(|| "127.0.0.1".into());
@@ -192,7 +192,11 @@ impl Config {
     /// Base URL users should open: `WEB_PUBLIC_URL` when set, else derived
     /// from `WEB_BIND` using this machine's primary IPv4 address.
     pub fn public_web_url(&self) -> String {
-        if let Some(u) = self.web_public_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        if let Some(u) = self
+            .web_public_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+        {
             return u.trim_end_matches('/').to_string();
         }
         let (host, port) = match self.web_bind.rsplit_once(':') {
@@ -219,7 +223,10 @@ impl Config {
             "jellyfin={} auth={} | ts={}:{} {chan} nick=\"{}\" query={} | web={} | \
              grace={}s resume={} vol={} cap={}MB presence={:?} audio={}kbps/{} whisper={}",
             self.jellyfin_url,
-            auth_kind(self.jellyfin_api_key.as_deref(), self.jellyfin_username.as_deref()),
+            auth_kind(
+                self.jellyfin_api_key.as_deref(),
+                self.jellyfin_username.as_deref()
+            ),
             self.ts_host,
             self.ts_port,
             self.ts_nickname,
@@ -258,8 +265,7 @@ fn yes_no(b: bool) -> &'static str {
 }
 
 fn required(key: &str) -> Result<String> {
-    let v = std::env::var(key)
-        .with_context(|| format!("required config {key} is not set"))?;
+    let v = std::env::var(key).with_context(|| format!("required config {key} is not set"))?;
     if v.trim().is_empty() {
         anyhow::bail!("required config {key} is empty");
     }
@@ -340,7 +346,10 @@ mod tests {
             channel_target_of("Music").unwrap(),
             ChannelTarget::Name("Music".into())
         );
-        assert!(channel_target_of("-1").is_err(), "negative id must fail fast");
+        assert!(
+            channel_target_of("-1").is_err(),
+            "negative id must fail fast"
+        );
     }
 
     #[test]
@@ -364,6 +373,9 @@ mod tests {
             c.ts_identity_path,
             PathBuf::from("/srv/quark-test-data/identity.json")
         );
-        assert_eq!(c.state_path, PathBuf::from("/srv/quark-test-data/state.json"));
+        assert_eq!(
+            c.state_path,
+            PathBuf::from("/srv/quark-test-data/state.json")
+        );
     }
 }

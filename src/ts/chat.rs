@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::jellyfin::Jellyfin;
 use crate::jellyfin::models::Track;
-use crate::ts::presence::WebQuery;
 use crate::player::{Command, ConnStatus, PlayState, PlayerHandle, RepeatMode, Snapshot};
+use crate::ts::presence::WebQuery;
 
 /// Minimum spacing between outbound chat messages (server flood protection).
 const SEND_GAP: Duration = Duration::from_millis(1200);
@@ -46,7 +46,10 @@ pub enum ChatReply {
     /// resolved destination (WebQuery lookup, since the bot's own bookkeeping
     /// misses clients that connected before it); None falls back to local
     /// bookkeeping in the supervisor.
-    Summon { client_id: u16, channel: Option<u64> },
+    Summon {
+        client_id: u16,
+        channel: Option<u64>,
+    },
     /// Phase 9: upload an avatar (resized cover art) and flag it. `hash` is
     /// the md5 hex of `bytes`, which the server expects in `client_flag_avatar`.
     Avatar { bytes: Vec<u8>, hash: String },
@@ -188,7 +191,11 @@ pub fn queue_line(s: &Snapshot, max: usize) -> String {
     if parts.is_empty() {
         format!("Nothing queued after the current track ({total} total).")
     } else {
-        format!("Next: {} [+{} more]", parts.join(" | "), total.saturating_sub(parts.len()))
+        format!(
+            "Next: {} [+{} more]",
+            parts.join(" | "),
+            total.saturating_sub(parts.len())
+        )
     }
 }
 
@@ -219,7 +226,14 @@ impl ChatCtx {
         codes: Option<Arc<crate::web::CodeStore>>,
         web_url: Option<String>,
     ) -> Self {
-        Self { player, jf, wq, codes, web_url, searches: HashMap::new() }
+        Self {
+            player,
+            jf,
+            wq,
+            codes,
+            web_url,
+            searches: HashMap::new(),
+        }
     }
 
     fn reply(text: impl Into<String>, ev: &ChatEvent) -> ChatReply {
@@ -296,7 +310,10 @@ impl ChatCtx {
                     ),
                     _ => "web login is not configured on this bot".to_string(),
                 };
-                vec![ChatReply::Say { to: Some(ev.invoker_id), text: truncate(&text) }]
+                vec![ChatReply::Say {
+                    to: Some(ev.invoker_id),
+                    text: truncate(&text),
+                }]
             }
             Cmd::Summon => {
                 let channel = match &self.wq {
@@ -316,7 +333,10 @@ impl ChatCtx {
                     ),
                 };
                 vec![
-                    ChatReply::Summon { client_id: ev.invoker_id, channel },
+                    ChatReply::Summon {
+                        client_id: ev.invoker_id,
+                        channel,
+                    },
                     reply,
                 ]
             }
@@ -413,11 +433,7 @@ impl ChatCtx {
             }
             Cmd::Play(arg) => match self.resolve_play(ev, arg).await {
                 Ok(tracks) => {
-                    let title = format!(
-                        "{} — {}",
-                        tracks[0].title,
-                        tracks[0].artists.join(", ")
-                    );
+                    let title = format!("{} — {}", tracks[0].title, tracks[0].artists.join(", "));
                     match self.player.send(Command::Play { tracks, start: 0 }) {
                         Ok(()) => vec![Self::reply(format!("▶ {title}"), ev)],
                         Err(e) => vec![Self::reply(format!("error: {e}"), ev)],
@@ -431,25 +447,21 @@ impl ChatCtx {
 
 /// Send one text message on a live connection: `to = None` posts to the
 /// channel, `Some(client)` sends a private message.
-pub fn send_text(
-    con: &mut tsclientlib::Connection,
-    text: &str,
-    to: Option<u16>,
-) -> Result<()> {
+pub fn send_text(con: &mut tsclientlib::Connection, text: &str, to: Option<u16>) -> Result<()> {
     use ts_bookkeeping::messages::c2s;
     use tsproto_types::{ClientId, TextMessageTargetMode};
     let target = match to {
         Some(_) => TextMessageTargetMode::Client,
         None => TextMessageTargetMode::Channel,
     };
-    let cmd = c2s::OutSendTextMessageMessage::new(&mut std::iter::once(
-        c2s::OutSendTextMessagePart {
+    let cmd =
+        c2s::OutSendTextMessageMessage::new(&mut std::iter::once(c2s::OutSendTextMessagePart {
             target,
             target_client_id: to.map(ClientId),
             message: text.into(),
-        },
-    ));
-    con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+        }));
+    con.get_tsproto_client_mut()?
+        .send_packet(cmd.into_packet())?;
     Ok(())
 }
 
@@ -487,9 +499,15 @@ mod tests {
 
     #[test]
     fn parses_all_commands() {
-        assert_eq!(parse("!play raining again"), Some(Cmd::Play("raining again")));
+        assert_eq!(
+            parse("!play raining again"),
+            Some(Cmd::Play("raining again"))
+        );
         assert_eq!(parse("!P 42"), Some(Cmd::Play("42")));
-        assert_eq!(parse("  !search  pet sounds "), Some(Cmd::Search("pet sounds")));
+        assert_eq!(
+            parse("  !search  pet sounds "),
+            Some(Cmd::Search("pet sounds"))
+        );
         assert_eq!(parse("!queue"), Some(Cmd::Queue));
         assert_eq!(parse("!q"), Some(Cmd::Queue));
         assert_eq!(parse("!next"), Some(Cmd::Next));
@@ -532,11 +550,20 @@ mod tests {
         };
         let mut s = Snapshot {
             state: PlayState::Playing,
-            current: Some(QueueEntry { id: 1, track: track(1, "First") }),
+            current: Some(QueueEntry {
+                id: 1,
+                track: track(1, "First"),
+            }),
             position: StdDuration::from_secs(65),
             queue: vec![
-                QueueEntry { id: 1, track: track(1, "First") },
-                QueueEntry { id: 2, track: track(2, "Second") },
+                QueueEntry {
+                    id: 1,
+                    track: track(1, "First"),
+                },
+                QueueEntry {
+                    id: 2,
+                    track: track(2, "Second"),
+                },
             ],
             volume: 42,
             shuffle: true,

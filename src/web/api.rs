@@ -115,7 +115,6 @@ async fn cmd(st: &WebState, c: Command) -> Response {
     ok_state(st)
 }
 
-
 // ---------- player ----------
 
 /// Fan-out cap for ids[] in queue/play requests — consistent with the
@@ -130,7 +129,11 @@ fn bounded_ids(v: &Value) -> Result<Vec<String>, String> {
     let Some(arr) = v.get("ids").and_then(Value::as_array) else {
         return Err("ids[] required".into());
     };
-    let ids: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let ids: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     if ids.is_empty() || ids.len() > MAX_IDS {
         return Err(format!("ids[] must be 1..={MAX_IDS}"));
     }
@@ -144,12 +147,16 @@ pub(crate) async fn player_action(
 ) -> Response {
     // "play" consumes {ids[], start?}; the others take no body.
     if action == "play" {
-        let Json(v) = body.unwrap_or_else(|_| Json(Value::Null));
+        let Json(v) = body.unwrap_or(Json(Value::Null));
         let ids = match bounded_ids(&v) {
             Ok(ids) => ids,
             Err(m) => return err(StatusCode::BAD_REQUEST, m),
         };
-        let start = v.get("start").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(0);
+        let start = v
+            .get("start")
+            .and_then(Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(0);
         let tracks = match fetch_tracks(&st, &ids).await {
             Ok(t) => t,
             Err(e) => return internal(e),
@@ -183,7 +190,13 @@ pub(crate) async fn player_seek(
     if !body.position_secs.is_finite() || body.position_secs < 0.0 {
         return err(StatusCode::BAD_REQUEST, "bad position");
     }
-    cmd(&st, Command::Seek { secs: body.position_secs }).await
+    cmd(
+        &st,
+        Command::Seek {
+            secs: body.position_secs,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -198,7 +211,13 @@ pub(crate) async fn player_volume(
     if body.volume > 100 {
         return err(StatusCode::BAD_REQUEST, "volume is 0..=100");
     }
-    cmd(&st, Command::Volume { percent: body.volume }).await
+    cmd(
+        &st,
+        Command::Volume {
+            percent: body.volume,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -249,8 +268,14 @@ pub(crate) async fn player_audio(
     {
         return err(StatusCode::BAD_REQUEST, "bitrate_kbps is 6..=510");
     }
-    cmd(&st, Command::AudioSettings { whisper: body.whisper, bitrate_kbps: body.bitrate_kbps })
-        .await
+    cmd(
+        &st,
+        Command::AudioSettings {
+            whisper: body.whisper,
+            bitrate_kbps: body.bitrate_kbps,
+        },
+    )
+    .await
 }
 
 // ---------- queue ----------
@@ -288,10 +313,7 @@ pub(crate) async fn queue_add(
 /// Delete by queue index — kept as a fallback for stale clients. The UI
 /// uses the id route below: an index resolved from a snapshot can already
 /// be stale by the time the command lands (#20).
-pub(crate) async fn queue_del(
-    State(st): State<WebState>,
-    Path(index): Path<usize>,
-) -> Response {
+pub(crate) async fn queue_del(State(st): State<WebState>, Path(index): Path<usize>) -> Response {
     let s = st.player.snapshot();
     let Some(entry) = s.queue.get(index) else {
         return err(StatusCode::NOT_FOUND, "no such queue index");
@@ -301,10 +323,7 @@ pub(crate) async fn queue_del(
 }
 
 /// Delete by queue entry id — authoritative, no snapshot race (#20).
-pub(crate) async fn queue_del_id(
-    State(st): State<WebState>,
-    Path(id): Path<u64>,
-) -> Response {
+pub(crate) async fn queue_del_id(State(st): State<WebState>, Path(id): Path<u64>) -> Response {
     cmd(&st, Command::Remove { id }).await
 }
 
@@ -319,10 +338,7 @@ pub(crate) struct MoveBody {
     id: Option<u64>,
 }
 
-pub(crate) async fn queue_move(
-    State(st): State<WebState>,
-    Json(body): Json<MoveBody>,
-) -> Response {
+pub(crate) async fn queue_move(State(st): State<WebState>, Json(body): Json<MoveBody>) -> Response {
     let id = match body.id {
         Some(id) => id,
         None => {
@@ -365,19 +381,28 @@ pub(crate) async fn library_list(
     let out: Result<Value, anyhow::Error> = match kind.as_str() {
         "artists" => {
             let rows = st.jf.artists(start, limit, None).await;
-            rows.map(|r| json!({ "items": r.into_iter().map(|a| json!({
+            rows.map(|r| {
+                json!({ "items": r.into_iter().map(|a| json!({
                 "id": a.id, "name": a.name, "cover": a.cover_item_id
-            })).collect::<Vec<_>>() }))
+            })).collect::<Vec<_>>() })
+            })
         }
         "albums" => {
             let rows = st.jf.albums(start, limit, None).await;
-            rows.map(|r| json!({ "items": r.into_iter().map(|a| album_val(&a)).collect::<Vec<_>>() }))
+            rows.map(
+                |r| json!({ "items": r.into_iter().map(|a| album_val(&a)).collect::<Vec<_>>() }),
+            )
         }
         "playlists" => {
             let rows = st.jf.playlists(start, limit).await;
             rows.map(|r| json!({ "items": r.into_iter().map(|p| json!({"id": p.id, "name": p.name, "count": p.item_count})).collect::<Vec<_>>() }))
         }
-        other => return err(StatusCode::NOT_FOUND, format!("unknown library kind {other}")),
+        other => {
+            return err(
+                StatusCode::NOT_FOUND,
+                format!("unknown library kind {other}"),
+            );
+        }
     };
     match out {
         Ok(v) => Json(v).into_response(),
@@ -415,10 +440,7 @@ pub(crate) async fn library_search(
 }
 
 /// Artist page: metadata + albums + top tracks.
-pub(crate) async fn library_artist(
-    State(st): State<WebState>,
-    Path(id): Path<String>,
-) -> Response {
+pub(crate) async fn library_artist(State(st): State<WebState>, Path(id): Path<String>) -> Response {
     let artist = st.jf.artist(&id).await;
     let albums = st.jf.artist_albums(&id).await;
     let tracks = st.jf.artist_tracks(&id, 20).await;
@@ -430,17 +452,18 @@ pub(crate) async fn library_artist(
         }))
         .into_response(),
         (a, b, c) => {
-            let e = a.err().or(b.err()).or(c.err()).unwrap_or_else(|| anyhow::anyhow!("artist load"));
+            let e = a
+                .err()
+                .or(b.err())
+                .or(c.err())
+                .unwrap_or_else(|| anyhow::anyhow!("artist load"));
             internal(e)
         }
     }
 }
 
 /// Album page: metadata (year/count/cover) + tracks.
-pub(crate) async fn library_album(
-    State(st): State<WebState>,
-    Path(id): Path<String>,
-) -> Response {
+pub(crate) async fn library_album(State(st): State<WebState>, Path(id): Path<String>) -> Response {
     let album = st.jf.album(&id).await;
     let tracks = st.jf.album_tracks(&id).await;
     match (album, tracks) {
@@ -458,7 +481,10 @@ pub(crate) async fn library_album(
             .into_response()
         }
         (a, t) => {
-            let e = a.err().or(t.err()).unwrap_or_else(|| anyhow::anyhow!("album load"));
+            let e = a
+                .err()
+                .or(t.err())
+                .unwrap_or_else(|| anyhow::anyhow!("album load"));
             internal(e)
         }
     }
@@ -486,7 +512,11 @@ pub(crate) async fn library_search_all(
         }))
         .into_response(),
         (a, b, c) => {
-            let e = a.err().or(b.err()).or(c.err()).unwrap_or_else(|| anyhow::anyhow!("search"));
+            let e = a
+                .err()
+                .or(b.err())
+                .or(c.err())
+                .unwrap_or_else(|| anyhow::anyhow!("search"));
             internal(e)
         }
     }
@@ -556,7 +586,10 @@ pub(crate) async fn playlist_add(
     Json(body): Json<IdsBody>,
 ) -> Response {
     if body.ids.is_empty() || body.ids.len() > MAX_IDS {
-        return err(StatusCode::BAD_REQUEST, format!("ids[] must be 1..={MAX_IDS}"));
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("ids[] must be 1..={MAX_IDS}"),
+        );
     }
     match st.jf.playlist_add(&id, &body.ids).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -575,7 +608,10 @@ pub(crate) async fn playlist_remove(
     Json(body): Json<EntryIdsBody>,
 ) -> Response {
     if body.entry_ids.is_empty() || body.entry_ids.len() > MAX_IDS {
-        return err(StatusCode::BAD_REQUEST, format!("entry_ids[] must be 1..={MAX_IDS}"));
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("entry_ids[] must be 1..={MAX_IDS}"),
+        );
     }
     match st.jf.playlist_remove(&id, &body.entry_ids).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -626,10 +662,7 @@ pub(crate) async fn history(State(st): State<WebState>) -> Response {
     .into_response()
 }
 
-pub(crate) async fn cover(
-    State(st): State<WebState>,
-    Path(id): Path<String>,
-) -> Response {
+pub(crate) async fn cover(State(st): State<WebState>, Path(id): Path<String>) -> Response {
     match st.jf.cover(&id, 400).await {
         Ok(Some(bytes)) => {
             let ctype = if bytes.starts_with(b"RIFF") {
@@ -640,7 +673,10 @@ pub(crate) async fn cover(
                 "image/jpeg"
             };
             (
-                [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "public, max-age=86400")],
+                [
+                    (header::CONTENT_TYPE, ctype),
+                    (header::CACHE_CONTROL, "public, max-age=86400"),
+                ],
                 bytes.to_vec(),
             )
                 .into_response()
@@ -675,10 +711,7 @@ pub(crate) async fn status(State(st): State<WebState>) -> Response {
     Json(v).into_response()
 }
 
-pub(crate) async fn bot_action(
-    State(st): State<WebState>,
-    Path(action): Path<String>,
-) -> Response {
+pub(crate) async fn bot_action(State(st): State<WebState>, Path(action): Path<String>) -> Response {
     match action.as_str() {
         "connect" => st.sup.set_override(Some(true)),
         "disconnect" => st.sup.set_override(Some(false)),
@@ -687,7 +720,6 @@ pub(crate) async fn bot_action(
     }
     status(State(st)).await
 }
-
 
 /// Resolve Jellyfin ids to tracks, keeping input order; missing ones are
 /// skipped (a stale UI must not fail the whole request).
@@ -728,7 +760,10 @@ mod tests {
             vec!["a".to_string(), "b".to_string()]
         );
         let at_cap: Vec<String> = (0..MAX_IDS).map(|i| i.to_string()).collect();
-        assert_eq!(bounded_ids(&json!({ "ids": at_cap })).unwrap().len(), MAX_IDS);
+        assert_eq!(
+            bounded_ids(&json!({ "ids": at_cap })).unwrap().len(),
+            MAX_IDS
+        );
         let over: Vec<String> = (0..=MAX_IDS).map(|i| i.to_string()).collect();
         assert!(bounded_ids(&json!({ "ids": over })).is_err(), "over cap");
     }

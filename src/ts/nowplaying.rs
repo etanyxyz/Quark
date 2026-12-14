@@ -97,7 +97,10 @@ impl NowPlaying {
         }
         self.last_conn = s.connection;
         let track_key = s.current.as_ref().map(|e| e.track.id.clone());
-        let cover = s.current.as_ref().and_then(|e| e.track.cover_item_id.clone());
+        let cover = s
+            .current
+            .as_ref()
+            .and_then(|e| e.track.cover_item_id.clone());
         let track_changed = track_key != self.last_track;
         let cover_changed = cover.is_some() && cover != self.last_cover;
         if !track_changed && !cover_changed {
@@ -138,8 +141,17 @@ impl NowPlaying {
             match self.jf.cover(&item, AVATAR_PX).await {
                 Ok(Some(bytes)) => {
                     let hash = avatar_hash(&bytes);
-                    tracing::info!("nowplaying: avatar upload {} bytes (md5 {hash})", bytes.len());
-                    if tx.send(ChatReply::Avatar { bytes: bytes.to_vec(), hash }).is_err() {
+                    tracing::info!(
+                        "nowplaying: avatar upload {} bytes (md5 {hash})",
+                        bytes.len()
+                    );
+                    if tx
+                        .send(ChatReply::Avatar {
+                            bytes: bytes.to_vec(),
+                            hash,
+                        })
+                        .is_err()
+                    {
                         tracing::warn!("nowplaying: avatar channel closed");
                     } else {
                         self.last_cover = Some(item);

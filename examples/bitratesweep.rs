@@ -40,8 +40,7 @@ async fn main() -> Result<()> {
 
     let mut recv_args = args.clone();
     recv_args.nick = "SweepRecv".into();
-    let mut con_send =
-        tscommon::connect_retry(&args, "data/sweep-send-identity.json", 5).await?;
+    let mut con_send = tscommon::connect_retry(&args, "data/sweep-send-identity.json", 5).await?;
     let mut con_recv =
         tscommon::connect_retry(&recv_args, "data/sweep-recv-identity.json", 5).await?;
     wait_init(&mut con_send).await?;
@@ -106,7 +105,7 @@ async fn main() -> Result<()> {
                             data: &out[..n],
                         })
                     };
-                    if tx.send(packet.into()).await.is_err() {
+                    if tx.send(packet).await.is_err() {
                         break;
                     }
                 }
@@ -134,17 +133,17 @@ async fn main() -> Result<()> {
     let mut recv_times: Vec<Instant> = Vec::new();
     let mut drain_deadline: Option<Instant> = None;
     let mut recv_events = con_recv.events();
-    let mut decoder = audiopus::coder::Decoder::new(SampleRate::Hz48000, Channels::Stereo)
-        .expect("opus decoder");
+    let mut decoder =
+        audiopus::coder::Decoder::new(SampleRate::Hz48000, Channels::Stereo).expect("opus decoder");
     let mut pcm = [0f32; FRAME_SAMPLES * CHANNELS];
     let mut decode_errs = 0usize;
     let mut peak = 0f32;
 
     loop {
-        if let Some(dl) = drain_deadline {
-            if Instant::now() >= dl {
-                break;
-            }
+        if let Some(dl) = drain_deadline
+            && Instant::now() >= dl
+        {
+            break;
         }
         let timeout = drain_deadline
             .map(|dl| dl.saturating_duration_since(Instant::now()))

@@ -93,7 +93,10 @@ pub async fn fetch(
     jf: &crate::jellyfin::Jellyfin,
     track: &crate::jellyfin::models::Track,
 ) -> Result<EncodedFile> {
-    let ext = track.container.as_deref().map(|c| c.trim_start_matches('.').to_owned());
+    let ext = track
+        .container
+        .as_deref()
+        .map(|c| c.trim_start_matches('.').to_owned());
     if track.size_bytes.is_some_and(|s| s > jf.max_static_bytes) {
         tracing::info!(
             "track {:?} is {} MB (> MAX_STATIC_MB), going straight to transcode",
@@ -121,7 +124,10 @@ pub async fn fetch(
         },
         Err(e) => {
             // Size-cap or stream error: a transcode is smaller and streamable.
-            tracing::info!("static fetch for {:?} failed ({e}), requesting transcode", track.title);
+            tracing::info!(
+                "static fetch for {:?} failed ({e}), requesting transcode",
+                track.title
+            );
             transcode(jf, track).await
         }
     }
@@ -150,7 +156,10 @@ async fn transcode(
             ext: Some(fmt),
             transcoded: true,
         }),
-        Err(e) => Err(anyhow!("transcode for {:?} not decodable: {e}", track.title)),
+        Err(e) => Err(anyhow!(
+            "transcode for {:?} not decodable: {e}",
+            track.title
+        )),
     }
 }
 
@@ -207,7 +216,12 @@ fn with_open<T>(
         hint.with_extension(e);
     }
     let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
         .map_err(|e| SourceError::Unsupported(format!("{e}")))?;
     f(&mut format)
 }
@@ -431,7 +445,7 @@ mod tests {
         // 2 s of 44.1 kHz mono -> ~96k stereo frames
         let secs = stats.frames as f64 / 48_000.0;
         assert!((secs - 2.0).abs() < 0.1, "decoded {secs}s, expected ~2s");
-        assert!(out.len() % 2 == 0);
+        assert!(out.len().is_multiple_of(2));
         let peak = out.iter().fold(0f32, |m, &x| m.max(x.abs()));
         assert!(peak > 0.3, "tone lost in decode: {peak}");
         assert_eq!(stats.decode_errors, 0);
@@ -496,8 +510,14 @@ mod tests {
             let stats = decode_to_emit(&f, 0.0, &stop, |c| samples += c.len())
                 .unwrap_or_else(|e| panic!("{name}: decode failed: {e}"));
             let secs = stats.frames as f64 / 48_000.0;
-            println!("{name}: in {rate}Hz/{ch}ch -> {secs:.2}s, {} pkts", stats.packets);
-            assert!(secs > 1.5 && secs < 2.6, "{name}: got {secs}s for a 2s fixture");
+            println!(
+                "{name}: in {rate}Hz/{ch}ch -> {secs:.2}s, {} pkts",
+                stats.packets
+            );
+            assert!(
+                secs > 1.5 && secs < 2.6,
+                "{name}: got {secs}s for a 2s fixture"
+            );
             assert!(samples > 96_000);
         }
     }
@@ -532,10 +552,7 @@ mod tests {
             total += n;
         }
         let s2 = decode_to_ring(&f, 0.0, &ring, &stop).unwrap_or_default();
-        println!(
-            "gapless dbg: drained={total} s2.frames={}",
-            s2.frames,
-        );
+        println!("gapless dbg: drained={total} s2.frames={}", s2.frames,);
         assert!(!s1.aborted && !s2.aborted);
         assert!(s1.frames > 90_000 && s2.frames > 90_000);
         assert_eq!(total, s1.frames * 2, "ring undelivered samples: {total}");

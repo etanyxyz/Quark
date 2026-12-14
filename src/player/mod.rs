@@ -114,7 +114,10 @@ impl Default for Snapshot {
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Replace the queue and start at index `start`.
-    Play { tracks: Vec<Track>, start: usize },
+    Play {
+        tracks: Vec<Track>,
+        start: usize,
+    },
     Pause,
     Resume,
     TogglePause,
@@ -122,17 +125,38 @@ pub enum Command {
     Stop,
     Next,
     Prev,
-    Seek { secs: f64 },
-    Volume { percent: u32 },
-    Shuffle { on: bool },
-    Repeat { mode: RepeatMode },
+    Seek {
+        secs: f64,
+    },
+    Volume {
+        percent: u32,
+    },
+    Shuffle {
+        on: bool,
+    },
+    Repeat {
+        mode: RepeatMode,
+    },
     /// Live audio output settings (web UI): whisper mode + codec quality.
     /// `None` fields keep their current value; safety clamps apply.
-    AudioSettings { whisper: Option<bool>, bitrate_kbps: Option<u32> },
-    Enqueue { tracks: Vec<Track>, mode: EnqueueMode },
-    Remove { id: EntryId },
-    Move { id: EntryId, to: usize },
-    Jump { pos: usize },
+    AudioSettings {
+        whisper: Option<bool>,
+        bitrate_kbps: Option<u32>,
+    },
+    Enqueue {
+        tracks: Vec<Track>,
+        mode: EnqueueMode,
+    },
+    Remove {
+        id: EntryId,
+    },
+    Move {
+        id: EntryId,
+        to: usize,
+    },
+    Jump {
+        pos: usize,
+    },
     /// Drop the whole queue and stop.
     Clear,
     /// Presence-driven pause (PLAN Phase 5): distinguished from a manual
@@ -162,10 +186,8 @@ pub enum Command {
 
 /// Track-bytes provider: Jellyfin in production, canned in tests.
 pub trait Fetcher: Send + Sync {
-    fn fetch(
-        &self,
-        track: Track,
-    ) -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>>;
+    fn fetch(&self, track: Track)
+    -> Pin<Box<dyn Future<Output = Result<EncodedFile>> + Send + '_>>;
 }
 
 #[derive(Clone)]
@@ -209,7 +231,13 @@ impl Player {
         volume: u32,
         settings: AudioSettings,
     ) -> (PlayerHandle, tokio::task::JoinHandle<()>) {
-        Self::spawn_with(fetcher, backend, volume, settings, Duration::from_millis(200))
+        Self::spawn_with(
+            fetcher,
+            backend,
+            volume,
+            settings,
+            Duration::from_millis(200),
+        )
     }
 
     fn spawn_with(
@@ -385,29 +413,28 @@ impl Actor {
                     // restored pause (and resume_at, which also guards the
                     // empty-job "finished" tick).
                     self.auto_paused = false;
-                } else if self.state == PlayState::Playing
-                    || (self.state == PlayState::Paused && self.auto_paused)
+                } else if (self.state == PlayState::Playing
+                    || (self.state == PlayState::Paused && self.auto_paused))
+                    && let Some(e) = self.queue.current()
                 {
-                    if let Some(e) = self.queue.current() {
-                        let id = e.id;
-                        // Resume in place when the backend still holds this
-                        // entry's job — an outage pauses without flushing
-                        // (#1/#10), so the position survives. Only a job we
-                        // cannot find (flushed/retired) replays from zero.
-                        let p = self.backend.progress();
-                        let live = p.entry_id == Some(id) && !p.finished;
-                        self.state = PlayState::Playing;
-                        self.backend.set_paused(false);
-                        if !live {
-                            self.start_entry(id, 0.0);
-                        }
+                    let id = e.id;
+                    // Resume in place when the backend still holds this
+                    // entry's job — an outage pauses without flushing
+                    // (#1/#10), so the position survives. Only a job we
+                    // cannot find (flushed/retired) replays from zero.
+                    let p = self.backend.progress();
+                    let live = p.entry_id == Some(id) && !p.finished;
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
+                    if !live {
+                        self.start_entry(id, 0.0);
                     }
                 }
             }
             Command::Stop => {
                 self.resume_at = None;
                 self.stop_now()
-            },
+            }
             Command::Next => {
                 self.resume_at = None;
                 match self.queue.advance_manual() {
@@ -445,25 +472,28 @@ impl Actor {
                     self.resume_at = Some(*r);
                     return;
                 }
-                if let (Some(cur), Some((fid, file))) =
-                    (self.queue.current().map(|e| e.id), self.current_file.clone())
+                if let (Some(cur), Some((fid, file))) = (
+                    self.queue.current().map(|e| e.id),
+                    self.current_file.clone(),
+                ) && fid == cur
                 {
-                    if fid == cur {
-                        let dur = self
-                            .queue
-                            .current()
-                            .map_or(0.0, |e| e.track.duration.as_secs_f64());
-                        let clamped = secs.clamp(0.0, dur);
-                        self.replace_with(cur, &file, clamped);
-                        self.state = PlayState::Playing;
-                        self.backend.set_paused(false);
-                    }
+                    let dur = self
+                        .queue
+                        .current()
+                        .map_or(0.0, |e| e.track.duration.as_secs_f64());
+                    let clamped = secs.clamp(0.0, dur);
+                    self.replace_with(cur, &file, clamped);
+                    self.state = PlayState::Playing;
+                    self.backend.set_paused(false);
                 }
             }
             Command::Volume { percent } => self.backend.set_volume(percent.min(100)),
             Command::Shuffle { on } => self.queue.set_shuffle(on),
             Command::Repeat { mode } => self.queue.set_repeat(mode),
-            Command::AudioSettings { whisper, bitrate_kbps } => {
+            Command::AudioSettings {
+                whisper,
+                bitrate_kbps,
+            } => {
                 let (w, b) = self.settings.configure(whisper, bitrate_kbps);
                 tracing::info!("player: audio settings -> whisper={w} bitrate={b}kbps");
             }
@@ -501,7 +531,7 @@ impl Actor {
                 self.backend.drop_job(id);
                 self.prefetched.remove(&id);
                 self.chained.remove(&id);
-                let is_current = self.queue.current().map_or(false, |e| e.id == id);
+                let is_current = self.queue.current().is_some_and(|e| e.id == id);
                 let (was_current, next) = self.queue.remove(id);
                 if is_current && was_current {
                     match next {
@@ -614,13 +644,23 @@ impl Actor {
         // Recently-played ring: one entry per track start, consecutive
         // restarts of the same track collapsed.
         if let Some(entry) = self.find_entry(id) {
-            let same = self.history.first().map(|h| h.track.id == entry.track.id).unwrap_or(false);
+            let same = self
+                .history
+                .first()
+                .map(|h| h.track.id == entry.track.id)
+                .unwrap_or(false);
             if !same {
                 let at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                self.history.insert(0, HistoryEntry { track: entry.track, at });
+                self.history.insert(
+                    0,
+                    HistoryEntry {
+                        track: entry.track,
+                        at,
+                    },
+                );
                 self.history.truncate(HISTORY_MAX);
             }
         }
@@ -639,9 +679,7 @@ impl Actor {
         if let Some(shared) = self
             .prefetched
             .iter()
-            .find(|(eid, _)| {
-                self.find_entry(**eid).map(|e| e.track.id == track_id) == Some(true)
-            })
+            .find(|(eid, _)| self.find_entry(**eid).map(|e| e.track.id == track_id) == Some(true))
             .map(|(_, f)| std::sync::Arc::clone(f))
         {
             tracing::debug!("player: entry {id} shares cached bytes of {track_id}");
@@ -670,8 +708,8 @@ impl Actor {
                 self.last_error = None;
                 let file = Arc::new(file);
                 self.prefetched.insert(id, Arc::clone(&file));
-                if self.pending_play.map_or(false, |(p, _)| p == id)
-                    && self.queue.current().map_or(false, |e| e.id == id)
+                if self.pending_play.is_some_and(|(p, _)| p == id)
+                    && self.queue.current().is_some_and(|e| e.id == id)
                 {
                     let seek = self.pending_play.map_or(0.0, |(_, s)| s);
                     self.replace_with(id, &file, seek);
@@ -685,7 +723,7 @@ impl Actor {
                     .unwrap_or_default();
                 self.last_error = Some(format!("fetch failed for {title:?}: {e:#}"));
                 self.prefetched.remove(&id);
-                if self.pending_play.map_or(false, |(p, _)| p == id) {
+                if self.pending_play.is_some_and(|(p, _)| p == id) {
                     self.pending_play = None;
                     self.current_file = None;
                     let _ = self.tx.send(ActorMsg::AdvanceAfterFailure(id));
@@ -696,7 +734,7 @@ impl Actor {
     }
 
     fn on_advance_after_failure(&mut self, failed: EntryId) {
-        if self.queue.current().map_or(false, |e| e.id == failed) {
+        if self.queue.current().is_some_and(|e| e.id == failed) {
             match self.queue.advance_manual() {
                 Some(id) => {
                     self.state = PlayState::Playing;
@@ -739,13 +777,12 @@ impl Actor {
 
         // Follow the backend across a gapless hand-off: only to entries we
         // chained (an explicit Replace keeps the cursor authoritative).
-        if let Some(audible) = p.entry_id {
-            if self.chained.contains(&audible)
-                && self.queue.current().map_or(true, |e| e.id != audible)
-                && self.queue.jump_to_id(audible)
-            {
-                self.chained.remove(&audible);
-            }
+        if let Some(audible) = p.entry_id
+            && self.chained.contains(&audible)
+            && self.queue.current().is_none_or(|e| e.id != audible)
+            && self.queue.jump_to_id(audible)
+        {
+            self.chained.remove(&audible);
         }
 
         // Phase 10: bound the source-byte cache. Whole files are buffered
@@ -763,17 +800,17 @@ impl Actor {
                 if self.remaining_secs(&p) < PREFETCH_SECS {
                     self.start_fetch(next_id);
                 }
-            } else if !self.chained.contains(&next_id) {
-                if let Some(file) = self.prefetched.get(&next_id).cloned() {
-                    tracing::debug!("player: chain entry {next_id}");
-                    self.backend.chain(PlayJob {
-                        entry_id: next_id,
-                        file: (*file).clone(),
-                        start_secs: 0.0,
-                        duration_secs: self.entry_duration(next_id),
-                    });
-                    self.chained.insert(next_id);
-                }
+            } else if !self.chained.contains(&next_id)
+                && let Some(file) = self.prefetched.get(&next_id).cloned()
+            {
+                tracing::debug!("player: chain entry {next_id}");
+                self.backend.chain(PlayJob {
+                    entry_id: next_id,
+                    file: (*file).clone(),
+                    start_secs: 0.0,
+                    duration_secs: self.entry_duration(next_id),
+                });
+                self.chained.insert(next_id);
             }
         }
 
@@ -875,10 +912,7 @@ impl Actor {
             || cur.history.first().map(|h| (&h.track.id, h.at))
                 != self.history.first().map(|h| (&h.track.id, h.at))
             || cur.queue.len() != self.queue.len()
-            || cur.queue
-                .iter()
-                .map(|e| e.id)
-                .ne(self.queue.ids_in_order());
+            || cur.queue.iter().map(|e| e.id).ne(self.queue.ids_in_order());
         if structural {
             // Bump so the SSE layer can ship the full queue document only
             // on structural moves; position-only updates ride as ticks (#25).
@@ -1017,12 +1051,11 @@ mod tests {
             "position-only ticks must not bump queue_version"
         );
         // Enqueueing is structural.
-        c.h
-            .send(Command::Enqueue {
-                tracks: vec![ttrack(2, 2.0)],
-                mode: crate::player::EnqueueMode::End,
-            })
-            .unwrap();
+        c.h.send(Command::Enqueue {
+            tracks: vec![ttrack(2, 2.0)],
+            mode: crate::player::EnqueueMode::End,
+        })
+        .unwrap();
         let s3 = wait_for(&c.h, 2000, |s| s.queue.len() == 2).await;
         assert!(s3.queue_version > v, "enqueue must bump queue_version");
         c.h.send(Command::Stop).unwrap();
@@ -1131,8 +1164,10 @@ mod tests {
             s2.position
         );
         c.h.send(Command::Resume).unwrap();
-        let s3 = wait_for(&c.h, 1000, |s| s.position > s1.position + Duration::from_millis(150))
-            .await;
+        let s3 = wait_for(&c.h, 1000, |s| {
+            s.position > s1.position + Duration::from_millis(150)
+        })
+        .await;
         assert_eq!(s3.state, PlayState::Playing);
         c.h.send(Command::Stop).unwrap();
         let s4 = wait_for(&c.h, 500, |s| s.state == PlayState::Stopped).await;
@@ -1157,7 +1192,11 @@ mod tests {
         // Within 3 s of track 3 -> back() steps to 2 (history).
         c.h.send(Command::Prev).unwrap();
         let s = wait_for(&c.h, 800, |s| s.current.as_ref().map(|e| e.id) == Some(2)).await;
-        assert!(s.position < Duration::from_millis(400), "prev restarts: {:?}", s.position);
+        assert!(
+            s.position < Duration::from_millis(400),
+            "prev restarts: {:?}",
+            s.position
+        );
         c.t.shutdown();
     }
 
@@ -1290,7 +1329,11 @@ mod tests {
         c.h.send(Command::ResyncAfterReturn).unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await;
         let s = c.h.snapshot();
-        assert_eq!(s.state, PlayState::Paused, "manual pause survives reconnect");
+        assert_eq!(
+            s.state,
+            PlayState::Paused,
+            "manual pause survives reconnect"
+        );
         assert_eq!(s.current.as_ref().map(|e| e.id), Some(1), "queue intact");
         c.t.shutdown();
     }
@@ -1328,7 +1371,10 @@ mod tests {
         let s = wait_for(&c.h, 500, |s| s.volume == 42).await;
         assert_eq!(s.volume, 42);
         c.h.send(Command::Clear).unwrap();
-        let s = wait_for(&c.h, 500, |s| s.state == PlayState::Stopped && s.queue.is_empty()).await;
+        let s = wait_for(&c.h, 500, |s| {
+            s.state == PlayState::Stopped && s.queue.is_empty()
+        })
+        .await;
         assert_eq!(s.state, PlayState::Stopped);
         c.t.shutdown();
     }
@@ -1337,24 +1383,36 @@ mod tests {
     async fn audio_settings_command_updates_snapshot_with_clamps() {
         let c = ctx();
         // Whisper off: high bitrate requests clamp to the safe normal cap.
-        c.h.send(Command::AudioSettings { whisper: Some(false), bitrate_kbps: Some(510) })
-            .unwrap();
+        c.h.send(Command::AudioSettings {
+            whisper: Some(false),
+            bitrate_kbps: Some(510),
+        })
+        .unwrap();
         let s = wait_for(&c.h, 500, |s| s.bitrate_kbps == 128).await;
         assert!(!s.whisper);
         assert_eq!(s.bitrate_kbps, 128);
         // Whisper on unlocks the full range.
-        c.h.send(Command::AudioSettings { whisper: Some(true), bitrate_kbps: Some(384) })
-            .unwrap();
+        c.h.send(Command::AudioSettings {
+            whisper: Some(true),
+            bitrate_kbps: Some(384),
+        })
+        .unwrap();
         let s = wait_for(&c.h, 500, |s| s.whisper && s.bitrate_kbps == 384).await;
         assert_eq!(s.bitrate_kbps, 384);
         // Partial update keeps the other field.
-        c.h.send(Command::AudioSettings { whisper: None, bitrate_kbps: Some(510) })
-            .unwrap();
+        c.h.send(Command::AudioSettings {
+            whisper: None,
+            bitrate_kbps: Some(510),
+        })
+        .unwrap();
         let s = wait_for(&c.h, 500, |s| s.bitrate_kbps == 510).await;
         assert!(s.whisper);
         // Turning whisper off caps the live bitrate.
-        c.h.send(Command::AudioSettings { whisper: Some(false), bitrate_kbps: None })
-            .unwrap();
+        c.h.send(Command::AudioSettings {
+            whisper: Some(false),
+            bitrate_kbps: None,
+        })
+        .unwrap();
         let s = wait_for(&c.h, 500, |s| !s.whisper).await;
         assert_eq!(s.bitrate_kbps, 128);
         c.t.shutdown();

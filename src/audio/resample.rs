@@ -138,12 +138,9 @@ impl To48Stereo {
             let written = {
                 let input =
                     InterleavedSlice::new(&self.scratch_in, STEREO, need).expect("scratch input");
-                let mut output = InterleavedSlice::new_mut(
-                    &mut self.scratch_out,
-                    STEREO,
-                    self.out_cap,
-                )
-                .expect("scratch output");
+                let mut output =
+                    InterleavedSlice::new_mut(&mut self.scratch_out, STEREO, self.out_cap)
+                        .expect("scratch output");
                 let mut idx = Indexing::new();
                 if let Some(pl) = partial {
                     idx.partial_len = Some(pl);

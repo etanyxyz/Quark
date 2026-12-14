@@ -25,8 +25,8 @@ use quark::audio::settings::AudioSettings;
 use quark::config::Config;
 use quark::jellyfin::Jellyfin;
 use quark::player::{
-    AudioBackend, BackendThreads, Command, EnqueueMode, JellyfinFetcher, Player, PlayerHandle,
-    PlayState, RepeatMode, Snapshot,
+    AudioBackend, BackendThreads, Command, EnqueueMode, JellyfinFetcher, PlayState, Player,
+    PlayerHandle, RepeatMode, Snapshot,
 };
 
 use tscommon::{Args, load_or_create_identity, wait_init};
@@ -97,16 +97,20 @@ async fn main() -> Result<()> {
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let settings = AudioSettings::new(false, 128);
     let (backend, threads): (AudioBackend, BackendThreads) =
-        AudioBackend::spawn(settings.clone(), 70, move |pkt| ptx.send(pkt.to_vec()).is_ok())?;
+        AudioBackend::spawn(settings.clone(), 70, move |pkt| {
+            ptx.send(pkt.to_vec()).is_ok()
+        })?;
     let fetcher = Arc::new(JellyfinFetcher { jf: Arc::new(jf) });
-    let (player, _task): (PlayerHandle, _) =
-        Player::spawn(fetcher, backend.clone(), 70, settings);
+    let (player, _task): (PlayerHandle, _) = Player::spawn(fetcher, backend.clone(), 70, settings);
 
     // --- script ---
-    let script = vec![
+    let script = [
         Step {
             name: "play",
-            cmds: vec![Command::Play { tracks: tracks.clone(), start: 0 }],
+            cmds: vec![Command::Play {
+                tracks: tracks.clone(),
+                start: 0,
+            }],
             min: Duration::from_secs(2),
             max: Duration::from_secs(30),
             done: audible,
@@ -153,7 +157,9 @@ async fn main() -> Result<()> {
             name: "volume+repeat-all",
             cmds: vec![
                 Command::Volume { percent: 90 },
-                Command::Repeat { mode: RepeatMode::All },
+                Command::Repeat {
+                    mode: RepeatMode::All,
+                },
             ],
             min: Duration::from_millis(300),
             max: Duration::from_secs(5),
@@ -178,7 +184,9 @@ async fn main() -> Result<()> {
     drive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     'outer: loop {
-        let events = con.events().try_for_each(|_e| future::ready(Ok::<(), tsclientlib::Error>(())));
+        let events = con
+            .events()
+            .try_for_each(|_e| future::ready(Ok::<(), tsclientlib::Error>(())));
         tokio::select! {
             p = prx.recv() => {
                 match p {

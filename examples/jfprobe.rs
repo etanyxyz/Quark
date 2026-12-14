@@ -38,7 +38,9 @@ async fn main() -> Result<()> {
         match jf.raw_json(path, &q).await {
             Ok(v) => println!(
                 "OK   {path}: total={} first={:?}",
-                v.get("TotalRecordCount").and_then(|x| x.as_u64()).unwrap_or(u64::MAX),
+                v.get("TotalRecordCount")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(u64::MAX),
                 v["Items"][0]["Name"].as_str()
             ),
             Err(e) => println!("FAIL {path}: {e}"),
@@ -52,8 +54,7 @@ async fn main() -> Result<()> {
         println!("probe track: {:?} {:?} {:?}", t.title, t.container, t.codec);
         match jf.transcode(&t.id, "mp3", "mp3", 192_000).await {
             Ok(b) => {
-                let parsable =
-                    quark::audio::source::probe_params(&b, Some("mp3")).is_ok();
+                let parsable = quark::audio::source::probe_params(&b, Some("mp3")).is_ok();
                 println!(
                     "transcode ok: {} bytes, decodable={parsable}, head={:02x?}",
                     b.len(),

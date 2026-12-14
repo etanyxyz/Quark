@@ -26,7 +26,7 @@ use quark::config::Config;
 use quark::jellyfin::Jellyfin;
 use quark::jellyfin::models::Track;
 
-use tscommon::{Args, StreamExt, load_or_create_identity, wait_init};
+use tscommon::{Args, load_or_create_identity, wait_init};
 
 struct Play {
     query: Option<String>,
@@ -36,7 +36,12 @@ struct Play {
 }
 
 fn play_args() -> Play {
-    let mut p = Play { query: None, gapless: false, start: 0.0, volume: 60 };
+    let mut p = Play {
+        query: None,
+        gapless: false,
+        start: 0.0,
+        volume: 60,
+    };
     let mut argv = std::env::args().skip(1);
     while let Some(k) = argv.next() {
         match k.as_str() {
@@ -81,16 +86,11 @@ async fn main() -> Result<()> {
     for t in &picks {
         println!(
             "pick: {:?} by {:?} {:?} {:?}",
-            t.title,
-            t.artists,
-            t.duration,
-            t.container
+            t.title, t.artists, t.duration, t.container
         );
     }
-    let files: Vec<EncodedFile> = futures::future::try_join_all(
-        picks.iter().map(|t| source::fetch(&jf, t)),
-    )
-    .await?;
+    let files: Vec<EncodedFile> =
+        futures::future::try_join_all(picks.iter().map(|t| source::fetch(&jf, t))).await?;
     for f in &files {
         println!(
             "fetched {} MB{}",
@@ -113,9 +113,13 @@ async fn main() -> Result<()> {
     let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let enc = OpusEncoder::new(quark::audio::encoder::App::Audio, 128_000)?;
     let settings = quark::audio::settings::AudioSettings::new(false, 128);
-    let pacer_h = pacer::spawn(Arc::clone(&ring), controls.clone(), enc, settings, move |pkt| {
-        ptx.send(pkt.to_vec()).is_ok()
-    });
+    let pacer_h = pacer::spawn(
+        Arc::clone(&ring),
+        controls.clone(),
+        enc,
+        settings,
+        move |pkt| ptx.send(pkt.to_vec()).is_ok(),
+    );
 
     // decoder thread: fill the ring back-to-back (gapless) until all done
     let rc = Arc::clone(&ring);
@@ -147,13 +151,18 @@ async fn main() -> Result<()> {
 
     // main loop: forward packets, pump events, honour --seconds and --start
     if pa.start > 0.0 {
-        println!("NOTE: --start {start} applies to the demo seek below", start = pa.start);
+        println!(
+            "NOTE: --start {start} applies to the demo seek below",
+            start = pa.start
+        );
     }
     let started = std::time::Instant::now();
     let deadline = Duration::from_secs(args.seconds);
     let mut sent = 0u64;
     'outer: loop {
-        let events = con.events().try_for_each(|_e| future::ready(Ok::<(), tsclientlib::Error>(())));
+        let events = con
+            .events()
+            .try_for_each(|_e| future::ready(Ok::<(), tsclientlib::Error>(())));
         tokio::select! {
             p = prx.recv() => {
                 match p {

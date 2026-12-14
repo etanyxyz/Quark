@@ -9,8 +9,8 @@
 //! The `WEB-*` println markers below are grepped by the gate scripts —
 //! keep them (and their spelling) intact.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -55,9 +55,8 @@ pub fn run_binary() -> Result<()> {
 }
 
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        "info,tsclientlib=warn,tsproto=warn,ts_bookkeeping=warn".into()
-    });
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,tsclientlib=warn,tsproto=warn,ts_bookkeeping=warn".into());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -70,8 +69,8 @@ pub fn load_or_create_identity(path: &str) -> Result<tsclientlib::Identity> {
     let p = std::path::Path::new(path);
     if p.exists() {
         let data = std::fs::read_to_string(p)?;
-        let id: tsclientlib::Identity = serde_json::from_str(&data)
-            .with_context(|| format!("bad identity file {path}"))?;
+        let id: tsclientlib::Identity =
+            serde_json::from_str(&data).with_context(|| format!("bad identity file {path}"))?;
         tracing::info!("identity loaded from {path}");
         Ok(id)
     } else {
@@ -110,7 +109,9 @@ pub async fn run(cfg: &Config) -> Result<()> {
             }
             true
         })?;
-    let fetcher = Arc::new(JellyfinFetcher { jf: Arc::clone(&jf) });
+    let fetcher = Arc::new(JellyfinFetcher {
+        jf: Arc::clone(&jf),
+    });
     let (player, _ptask): (PlayerHandle, _) =
         Player::spawn(fetcher, backend.clone(), vol, settings.clone());
 

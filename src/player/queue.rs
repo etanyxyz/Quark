@@ -189,10 +189,7 @@ impl PlayQueue {
 
     /// Append tracks to the back. Returns their ids (insertion order).
     pub fn push_end(&mut self, tracks: Vec<Track>) -> Vec<EntryId> {
-        let ids: Vec<_> = tracks
-            .into_iter()
-            .map(|t| self.make_entry(t))
-            .collect();
+        let ids: Vec<_> = tracks.into_iter().map(|t| self.make_entry(t)).collect();
         for &id in &ids {
             if self.shuffle {
                 // Random slot after the cursor.
@@ -213,10 +210,7 @@ impl PlayQueue {
 
     /// Insert so these play right after the *current* track, in order.
     pub fn insert_next(&mut self, tracks: Vec<Track>) -> Vec<EntryId> {
-        let ids: Vec<_> = tracks
-            .into_iter()
-            .map(|t| self.make_entry(t))
-            .collect();
+        let ids: Vec<_> = tracks.into_iter().map(|t| self.make_entry(t)).collect();
         let at = (self.cursor + 1).min(self.order.len());
         for (k, id) in ids.iter().enumerate() {
             self.order.insert(at + k, *id);
@@ -328,10 +322,10 @@ impl PlayQueue {
     /// Jump to a queue position (0-based, playback order).
     pub fn jump(&mut self, pos: usize) -> Option<EntryId> {
         if pos < self.order.len() {
-            if pos != self.cursor {
-                if let Some(cur) = self.current_id() {
-                    self.history.push(cur);
-                }
+            if pos != self.cursor
+                && let Some(cur) = self.current_id()
+            {
+                self.history.push(cur);
             }
             self.cursor = pos;
             Some(self.order[self.cursor])

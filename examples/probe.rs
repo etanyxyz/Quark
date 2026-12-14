@@ -26,10 +26,13 @@ fn goertzel(samples: &[f32], freq: f32) -> f32 {
     let k = (0.5 + n * freq / SAMPLE_RATE).floor();
     let w = 2.0 * std::f32::consts::PI * k / n;
     let coeff = 2.0 * w.cos();
-    let (mut s0, mut s1, mut s2) = (0f32, 0f32, 0f32);
+    let (mut s1, mut s2) = (0f32, 0f32);
     for &x in samples {
-        s0 = x + coeff * s1 - s2;
-        (s1, s2) = (s0, s1);
+        // Resonator state: only (s1, s2) carry across iterations; s0 is the
+        // fresh output each step.
+        let s0 = x + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
     }
     (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt() / n
 }
@@ -44,8 +47,8 @@ async fn main() -> Result<()> {
     let mut con = tscommon::connect(&args, id)?;
     wait_init(&mut con).await?;
 
-    let mut decoder = audiopus::coder::Decoder::new(SampleRate::Hz48000, Channels::Stereo)
-        .expect("opus decoder");
+    let mut decoder =
+        audiopus::coder::Decoder::new(SampleRate::Hz48000, Channels::Stereo).expect("opus decoder");
     use std::convert::TryFrom;
 
     let deadline = Instant::now() + Duration::from_secs(args.seconds);
@@ -75,8 +78,8 @@ async fn main() -> Result<()> {
                 }
                 let n = match audiopus::packet::Packet::try_from(data) {
                     Ok(pkt) => {
-                        let outs = audiopus::MutSignals::try_from(&mut pcm[..])
-                            .expect("decode buffer");
+                        let outs =
+                            audiopus::MutSignals::try_from(&mut pcm[..]).expect("decode buffer");
                         decoder.decode_float(Some(pkt), outs, false).unwrap_or(0)
                     }
                     Err(e) => {
@@ -161,9 +164,7 @@ async fn main() -> Result<()> {
         println!("PROBE FAIL: silent (peak {peak:.4})");
         ok = false;
     }
-    if !args.no_tone
-        && ((best_freq - args.freq).abs() > 15.0 || best_mag < ref_mag * 1.5)
-    {
+    if !args.no_tone && ((best_freq - args.freq).abs() > 15.0 || best_mag < ref_mag * 1.5) {
         println!(
             "PROBE FAIL: expected {:.0}Hz tone, found {best_freq:.0}Hz mag {best_mag:.4} vs ref {ref_mag:.4}",
             args.freq
@@ -182,7 +183,10 @@ async fn main() -> Result<()> {
         println!("active={} pkts, median {active_median:.4}", active.len());
         let need_active = args.seconds as usize * 10; // >=25% of the window
         if active.len() < need_active {
-            println!("PROBE FAIL: only {} active packets (< {need_active})", active.len());
+            println!(
+                "PROBE FAIL: only {} active packets (< {need_active})",
+                active.len()
+            );
             ok = false;
         } else if active_median < 0.02 {
             println!("PROBE FAIL: music too quiet ({active_median:.4})");

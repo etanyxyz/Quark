@@ -92,7 +92,10 @@ async fn wait_reply(con: &mut Connection, me: &str, got: &mut usize) -> bool {
     while start.elapsed() < STEP_WAIT {
         let before = *got;
         pump(con, Duration::from_millis(300), |e| {
-            if let Event::Message { invoker, message, .. } = e {
+            if let Event::Message {
+                invoker, message, ..
+            } = e
+            {
                 if invoker.name == me {
                     return; // own echo
                 }
@@ -154,7 +157,8 @@ async fn main() -> Result<()> {
             );
             cmd.write_arg("clid", &own);
             cmd.write_arg("cid", &cid);
-            con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+            con.get_tsproto_client_mut()?
+                .send_packet(cmd.into_packet())?;
             say!("CHATTER moved to {}", rest.trim());
             pump(&mut con, Duration::from_millis(600), |_| {}).await;
             // Give the flood bucket time to refill before the next message.
@@ -179,7 +183,8 @@ async fn main() -> Result<()> {
             );
             cmd.write_arg("clid", &id.0);
             cmd.write_arg("msg", &text);
-            con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+            con.get_tsproto_client_mut()?
+                .send_packet(cmd.into_packet())?;
             say!("CHATTER poke {nick} (clid={}): {text}", id.0);
         } else if let Some(rest) = step.strip_prefix("pm:") {
             // "pm:<nick>|<text>" — nicks may contain spaces ("Quark").
@@ -207,7 +212,9 @@ async fn main() -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(args.seconds) {
         pump(&mut con, Duration::from_millis(300), |e| {
-            if let Event::Message { invoker, message, .. } = e
+            if let Event::Message {
+                invoker, message, ..
+            } = e
                 && invoker.name != args.nick
             {
                 say!("CHAT {}: {}", invoker.name, message);

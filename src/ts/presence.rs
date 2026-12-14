@@ -178,7 +178,11 @@ impl WebQuery {
         {
             anyhow::bail!("webquery {cmd} error: {}", str_of(&body, "status"));
         }
-        Ok(body.get("body").and_then(Value::as_array).cloned().unwrap_or_default())
+        Ok(body
+            .get("body")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// Pure row predicate: type-0 client, not the bot (nick or dbid), and
@@ -282,7 +286,7 @@ impl WebQuery {
                 "presence row: clid={clid} muted={muted} nick={:?}",
                 str_of(r, "client_nickname")
             );
-            if !muted && info.first().is_some() {
+            if !muted && !info.is_empty() {
                 n += 1;
             }
         }
@@ -359,7 +363,10 @@ pub fn spawn_presence(
             let excl: Vec<u64> = exclude.borrow().map(|d| vec![d]).unwrap_or_default();
             match wq.audible_human_count(&excl, cid).await {
                 Ok(humans) => {
-                    tracing::debug!("presence poll: humans={humans} excl={excl:?} up={}", mach.up());
+                    tracing::debug!(
+                        "presence poll: humans={humans} excl={excl:?} up={}",
+                        mach.up()
+                    );
                     if let Some(ev) = mach.on_count(humans, Instant::now()) {
                         tracing::info!("presence: {ev:?} (humans={humans})");
                         let _ = tx.send(matches!(ev, PresenceEvent::GoUp));
@@ -382,11 +389,17 @@ mod tests {
         let mut m = PresenceMachine::new(PresenceMode::Query, Duration::from_secs(60));
         assert!(!m.up());
         assert_eq!(m.on_count(0, t0), None); // nobody: stays down
-        assert_eq!(m.on_count(2, t0 + Duration::from_secs(1)), Some(PresenceEvent::GoUp));
+        assert_eq!(
+            m.on_count(2, t0 + Duration::from_secs(1)),
+            Some(PresenceEvent::GoUp)
+        );
         assert_eq!(m.on_count(1, t0 + Duration::from_secs(5)), None); // no re-fire
         assert_eq!(m.on_count(0, t0 + Duration::from_secs(10)), None); // grace starts
         assert_eq!(m.on_count(0, t0 + Duration::from_secs(69)), None); // grace not over
-        assert_eq!(m.on_count(0, t0 + Duration::from_secs(71)), Some(PresenceEvent::GoDown));
+        assert_eq!(
+            m.on_count(0, t0 + Duration::from_secs(71)),
+            Some(PresenceEvent::GoDown)
+        );
         assert!(!m.up());
     }
 
@@ -400,7 +413,10 @@ mod tests {
         assert_eq!(m.on_count(0, t0 + Duration::from_secs(12)), None);
         // 10 s of *continuous* emptiness from t=12 is needed.
         assert_eq!(m.on_count(0, t0 + Duration::from_secs(21)), None);
-        assert_eq!(m.on_count(0, t0 + Duration::from_secs(23)), Some(PresenceEvent::GoDown));
+        assert_eq!(
+            m.on_count(0, t0 + Duration::from_secs(23)),
+            Some(PresenceEvent::GoDown)
+        );
     }
 
     #[test]
@@ -428,16 +444,16 @@ mod tests {
                 "client_nickname": "x",
             })
         };
-        let rows = vec![
-            row("1", "0", "2"),   // human
-            row("2", "0", "3"),   // human (bot)
-            row("3", "1", "0"),   // server query client
-            row("4", "0", "5"),   // human
+        let rows = [
+            row("1", "0", "2"), // human
+            row("2", "0", "3"), // human (bot)
+            row("3", "1", "0"), // server query client
+            row("4", "0", "5"), // human
         ];
         let humans = rows
             .iter()
             .filter(|c| num_of(c, "client_type") == Some(0))
-            .filter(|c| !vec![3u64].contains(&num_of(c, "client_database_id").unwrap()))
+            .filter(|c| ![3u64].contains(&num_of(c, "client_database_id").unwrap()))
             .count();
         assert_eq!(humans, 2);
     }
@@ -452,8 +468,7 @@ mod tests {
         assert_eq!(num_of(&open, "client_input_muted"), Some(0));
         assert_eq!(num_of(&numeric, "client_input_muted"), Some(0));
         // Same predicate audible_human_count uses per clientinfo row:
-        let audible =
-            |v: &Value| num_of(v, "client_input_muted") != Some(1) && !v.is_null();
+        let audible = |v: &Value| num_of(v, "client_input_muted") != Some(1) && !v.is_null();
         assert!(!audible(&muted));
         assert!(audible(&open));
         // A row without the field (unexpected shape) is treated as unmuted.

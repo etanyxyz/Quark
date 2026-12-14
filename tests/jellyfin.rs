@@ -112,7 +112,10 @@ async fn jellyfin_live() -> Result<()> {
     {
         let err = jf.audio(&big.id).await.unwrap_err();
         assert!(err.to_string().contains("over the configured limit"));
-        println!("cap ok: refused {:?} ({:?} bytes)", big.title, big.size_bytes);
+        println!(
+            "cap ok: refused {:?} ({:?} bytes)",
+            big.title, big.size_bytes
+        );
     }
 
     // --- cache: identical repeat within TTL ---

@@ -4,7 +4,7 @@
 //! is what TS OpusVoice requires (verified in Phase 1).
 
 use anyhow::{Context, Result, bail};
-use audiopus::{Application, Channels, Bitrate, SampleRate};
+use audiopus::{Application, Bitrate, Channels, SampleRate};
 
 pub const SAMPLE_RATE: usize = 48_000;
 pub const CHANNELS: usize = 2;
@@ -33,9 +33,8 @@ impl OpusEncoder {
             App::Audio => Application::Audio,
             App::Voip => Application::Voip,
         };
-        let enc =
-            audiopus::coder::Encoder::new(SampleRate::Hz48000, Channels::Stereo, application)
-                .context("creating opus encoder")?;
+        let enc = audiopus::coder::Encoder::new(SampleRate::Hz48000, Channels::Stereo, application)
+            .context("creating opus encoder")?;
         let this = Self {
             enc,
             out: vec![0u8; MAX_OPUS],
@@ -52,7 +51,7 @@ impl OpusEncoder {
         let want = if bps == 0 {
             Bitrate::Auto
         } else {
-            Bitrate::BitsPerSecond(bps.max(6_000).min(510_000) as i32)
+            Bitrate::BitsPerSecond(bps.clamp(6_000, 510_000) as i32)
         };
         if bps != 0 && self.bitrate == bps {
             return Ok(());
@@ -149,7 +148,9 @@ mod tests {
                 .unwrap();
         }
         assert!(n >= FRAME_SAMPLES / 2);
-        let peak = out[..n * CHANNELS].iter().fold(0f32, |m, &x| m.max(x.abs()));
+        let peak = out[..n * CHANNELS]
+            .iter()
+            .fold(0f32, |m, &x| m.max(x.abs()));
         assert!(peak > 0.35, "decoded tone too quiet: {peak}");
     }
 

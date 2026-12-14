@@ -188,7 +188,10 @@ impl Jellyfin {
             let token = self.auth.lock().await.token.clone();
             let resp = client
                 .get(&url)
-                .header(reqwest::header::AUTHORIZATION, self.auth_header(token.as_deref()))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    self.auth_header(token.as_deref()),
+                )
                 .query(query)
                 .send()
                 .await;
@@ -218,7 +221,9 @@ impl Jellyfin {
                 delay *= 3;
             }
         }
-        Err(anyhow!("jellyfin GET {path} failed after {RETRIES} attempts: {last_err}"))
+        Err(anyhow!(
+            "jellyfin GET {path} failed after {RETRIES} attempts: {last_err}"
+        ))
     }
 
     async fn get_json(&self, path: &str, query: &[(&str, String)]) -> Result<serde_json::Value> {
@@ -226,19 +231,28 @@ impl Jellyfin {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!("jellyfin GET {path} -> HTTP {status}: {}", truncate(&body, 200));
+            bail!(
+                "jellyfin GET {path} -> HTTP {status}: {}",
+                truncate(&body, 200)
+            );
         }
-        resp.json().await.with_context(|| format!("parsing jellyfin response for {path}"))
+        resp.json()
+            .await
+            .with_context(|| format!("parsing jellyfin response for {path}"))
     }
 
     /// GET a browse listing, through the TTL cache.
-    async fn query(&self, cache_key: String, path: &str, q: Vec<(&str, String)>) -> Result<QueryResult> {
+    async fn query(
+        &self,
+        cache_key: String,
+        path: &str,
+        q: Vec<(&str, String)>,
+    ) -> Result<QueryResult> {
         if let Some(v) = self.cache.lock().await.get(&cache_key) {
             return Ok(v);
         }
         let v = self.get_json(path, &q).await?;
-        let res: QueryResult =
-            serde_json::from_value(v).context("decoding jellyfin item list")?;
+        let res: QueryResult = serde_json::from_value(v).context("decoding jellyfin item list")?;
         self.cache.lock().await.insert(cache_key, res.clone());
         Ok(res)
     }
@@ -248,7 +262,10 @@ impl Jellyfin {
         let v = self
             .get_json(
                 &format!("/Users/{uid}/Items/{id}"),
-                &[("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into())],
+                &[(
+                    "Fields",
+                    "MediaSources,PrimaryImageAspectRatio,ArtistItems".into(),
+                )],
             )
             .await?;
         serde_json::from_value(v).context("decoding jellyfin item")
@@ -275,7 +292,12 @@ impl Jellyfin {
         Ok(res.items_only(Album::from_dto))
     }
 
-    pub async fn artists(&self, start: u32, limit: u32, search: Option<&str>) -> Result<Vec<Artist>> {
+    pub async fn artists(
+        &self,
+        start: u32,
+        limit: u32,
+        search: Option<&str>,
+    ) -> Result<Vec<Artist>> {
         let uid = self.user_id().await.context("jellyfin not authenticated")?;
         let mut q = vec![
             ("userId", uid.clone()),
@@ -334,7 +356,10 @@ impl Jellyfin {
     }
 
     /// Albums where this artist is the album artist.
-    pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<crate::jellyfin::models::Album>> {
+    pub async fn artist_albums(
+        &self,
+        artist_id: &str,
+    ) -> Result<Vec<crate::jellyfin::models::Album>> {
         let uid = self.user_id().await.context("jellyfin not authenticated")?;
         let q = vec![
             ("userId", uid.clone()),
@@ -362,7 +387,10 @@ impl Jellyfin {
             ("SortBy", "PlayCount,SortName".into()),
             ("SortOrder", "Descending".into()),
             ("Limit", limit.to_string()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
+            (
+                "Fields",
+                "MediaSources,PrimaryImageAspectRatio,ArtistItems".into(),
+            ),
         ];
         let key = format!("artist_tracks:{artist_id}:{limit}:{uid}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
@@ -378,7 +406,10 @@ impl Jellyfin {
             ("SortBy", "ParentIndexNumber,IndexNumber,SortName".into()),
             ("SortOrder", "Ascending".into()),
             ("Limit", "1000".into()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
+            (
+                "Fields",
+                "MediaSources,PrimaryImageAspectRatio,ArtistItems".into(),
+            ),
         ];
         let key = format!("albumtracks:{uid}:{album_id}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
@@ -399,7 +430,10 @@ impl Jellyfin {
         let uid = self.user_id().await.context("jellyfin not authenticated")?;
         let q = vec![
             ("userId", uid.clone()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
+            (
+                "Fields",
+                "MediaSources,PrimaryImageAspectRatio,ArtistItems".into(),
+            ),
         ];
         let key = format!("pltracks:{playlist_id}:{uid}");
         let res = self
@@ -410,7 +444,10 @@ impl Jellyfin {
             .iter()
             .map(|dto| PlaylistEntry {
                 track: Track::from_dto(dto),
-                entry_id: dto.playlist_item_id.clone().unwrap_or_else(|| dto.id.clone()),
+                entry_id: dto
+                    .playlist_item_id
+                    .clone()
+                    .unwrap_or_else(|| dto.id.clone()),
             })
             .collect())
     }
@@ -432,7 +469,10 @@ impl Jellyfin {
             let mut req = self
                 .api
                 .request(method.clone(), &url)
-                .header(reqwest::header::AUTHORIZATION, self.auth_header(token.as_deref()))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    self.auth_header(token.as_deref()),
+                )
                 .query(query);
             if let Some(b) = &body {
                 req = req.json(b);
@@ -447,7 +487,10 @@ impl Jellyfin {
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                bail!("jellyfin {method} {path} -> HTTP {status}: {}", truncate(&body, 200));
+                bail!(
+                    "jellyfin {method} {path} -> HTTP {status}: {}",
+                    truncate(&body, 200)
+                );
             }
             let text = resp.text().await.unwrap_or_default();
             return Ok(if text.trim().is_empty() {
@@ -473,7 +516,9 @@ impl Jellyfin {
             "Name": name, "Ids": ids, "UserId": uid,
             "MediaType": "Audio", "IsPublic": false,
         });
-        let v = self.write(reqwest::Method::POST, "/Playlists", &[], Some(body)).await?;
+        let v = self
+            .write(reqwest::Method::POST, "/Playlists", &[], Some(body))
+            .await?;
         let id = v
             .pointer("/Id")
             .and_then(|i| i.as_str())
@@ -526,8 +571,13 @@ impl Jellyfin {
     }
 
     pub async fn playlist_delete(&self, playlist_id: &str) -> Result<()> {
-        self.write(reqwest::Method::DELETE, &format!("/Items/{playlist_id}"), &[], None)
-            .await?;
+        self.write(
+            reqwest::Method::DELETE,
+            &format!("/Items/{playlist_id}"),
+            &[],
+            None,
+        )
+        .await?;
         self.invalidate_playlists().await;
         Ok(())
     }
@@ -540,7 +590,10 @@ impl Jellyfin {
             ("Recursive", "true".into()),
             ("StartIndex", start.to_string()),
             ("Limit", limit.to_string()),
-            ("Fields", "MediaSources,PrimaryImageAspectRatio,ArtistItems".into()),
+            (
+                "Fields",
+                "MediaSources,PrimaryImageAspectRatio,ArtistItems".into(),
+            ),
         ];
         let key = format!("search:{uid}:{term}:{start}:{limit}");
         let res = self.query(key, &format!("/Users/{uid}/Items"), q).await?;
@@ -556,7 +609,10 @@ impl Jellyfin {
         let resp = self
             .get(
                 &format!("/Items/{item_id}/Images/Primary"),
-                &[("maxWidth", max_width.to_string()), ("quality", "85".into())],
+                &[
+                    ("maxWidth", max_width.to_string()),
+                    ("quality", "85".into()),
+                ],
                 true,
             )
             .await?;
@@ -568,17 +624,24 @@ impl Jellyfin {
     }
 
     /// Full audio bytes of a track (`/Audio/{id}/stream?static=true`), capped.
-    pub async fn audio(&self, track_id: &str) -> Result<Bytes> {        let resp = self
+    pub async fn audio(&self, track_id: &str) -> Result<Bytes> {
+        let resp = self
             .get(
                 &format!("/Audio/{track_id}/stream"),
-                &[("static", "true".into()), ("deviceId", self.device_id.clone())],
+                &[
+                    ("static", "true".into()),
+                    ("deviceId", self.device_id.clone()),
+                ],
                 true,
             )
             .await?;
         let status = resp.status();
         if status != StatusCode::OK {
             let body = resp.text().await.unwrap_or_default();
-            bail!("jellyfin audio {track_id} -> HTTP {status}: {}", truncate(&body, 200));
+            bail!(
+                "jellyfin audio {track_id} -> HTTP {status}: {}",
+                truncate(&body, 200)
+            );
         }
         if let Some(len) = resp.content_length()
             && len > self.max_track_bytes

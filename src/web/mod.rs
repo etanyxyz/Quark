@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{Query, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -78,8 +78,7 @@ fn session_key(secret: &[u8], password: &[u8]) -> Vec<u8> {
 }
 
 fn sign(key: &[u8], expires: u64) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
     mac.update(&expires.to_le_bytes()[..]);
     hex::encode(mac.finalize().into_bytes())
 }
@@ -106,8 +105,7 @@ fn valid_cookie(key: &[u8], value: &str) -> bool {
     let Ok(got) = hex::decode(sig) else {
         return false;
     };
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
     mac.update(&expires.to_le_bytes()[..]);
     mac.verify_slice(&got).is_ok()
 }
@@ -116,7 +114,10 @@ fn valid_cookie(key: &[u8], value: &str) -> bool {
 /// (derived from the public URL's scheme): over plain LAN HTTP the flag
 /// would make browsers drop the cookie entirely (#26).
 fn cookie_attrs(public_url: &str, ttl: Duration) -> String {
-    let secure = public_url.trim().to_ascii_lowercase().starts_with("https://");
+    let secure = public_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://");
     format!(
         "Path=/; HttpOnly; SameSite=Lax; Max-Age={};{}",
         ttl.as_secs(),
@@ -137,14 +138,16 @@ fn cookie_of(headers: &HeaderMap, name: &str) -> Option<String> {
 
 async fn auth(State(st): State<WebState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
-    if path == "/login" || path.starts_with("/assets/") || path == "/favicon.ico" || path == "/healthz"
+    if path == "/login"
+        || path.starts_with("/assets/")
+        || path == "/favicon.ico"
+        || path == "/healthz"
     {
         return next.run(req).await;
     }
     let ok = {
         let key = session_key(&st.secret, st.password.as_bytes());
-        cookie_of(req.headers(), "quarksession")
-            .is_some_and(|c| valid_cookie(&key, &c))
+        cookie_of(req.headers(), "quarksession").is_some_and(|c| valid_cookie(&key, &c))
     };
     if ok {
         return next.run(req).await;
@@ -160,6 +163,9 @@ async fn auth(State(st): State<WebState>, req: Request, next: Next) -> Response 
 }
 
 /// Serve the app: bind `cfg.web_bind` and run forever on a spawned task.
+// Eight parameters is the honest shape of a wiring function — each one is a
+// distinct component; grouping them would only move the tuple around.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn(
     cfg: &Config,
     player: PlayerHandle,
@@ -198,7 +204,10 @@ pub async fn spawn(
         .route("/api/status", get(api::status))
         .route("/api/queue", get(api::queue).post(api::queue_add))
         .route("/api/queue/{index}", axum::routing::delete(api::queue_del))
-        .route("/api/queue/id/{entry_id}", axum::routing::delete(api::queue_del_id))
+        .route(
+            "/api/queue/id/{entry_id}",
+            axum::routing::delete(api::queue_del_id),
+        )
         .route("/api/queue/move", post(api::queue_move))
         .route("/api/queue/clear", post(api::queue_clear))
         .route("/api/player/{action}", post(api::player_action))
@@ -211,10 +220,7 @@ pub async fn spawn(
         .route("/api/library/search-all", get(api::library_search_all))
         .route("/api/library/artists/{id}", get(api::library_artist))
         .route("/api/library/albums/{id}", get(api::library_album))
-        .route(
-            "/api/library/{kind}",
-            get(api::library_list),
-        )
+        .route("/api/library/{kind}", get(api::library_list))
         .route("/api/library/{kind}/{id}/tracks", get(api::library_tracks))
         .route("/api/playlists", post(api::playlists_create))
         .route(
@@ -310,9 +316,7 @@ async fn login_post(
 pub(crate) fn form_field(body: &str, key: &str) -> Option<String> {
     body.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
-        (k == key).then(|| {
-            percent_decode(v)
-        })
+        (k == key).then(|| percent_decode(v))
     })
 }
 
@@ -406,7 +410,9 @@ async fn events(State(st): State<WebState>) -> Response {
             }
         }
     };
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -425,7 +431,10 @@ mod tests {
             "a pw-one cookie must fail under pw-two"
         );
         let k3 = session_key(b"other-secret", b"pw-one");
-        assert!(!valid_cookie(&k3, &v), "a different process secret must fail too");
+        assert!(
+            !valid_cookie(&k3, &v),
+            "a different process secret must fail too"
+        );
     }
 
     #[test]

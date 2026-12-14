@@ -152,10 +152,7 @@ pub fn run(
     // Replace arriving during prefill would block on the ack for the full
     // prefill window (#12).
     let prefill_deadline = Instant::now() + Duration::from_millis(200);
-    while ring.len() < pcm.len()
-        && Instant::now() < prefill_deadline
-        && !controls.stopped()
-    {
+    while ring.len() < pcm.len() && Instant::now() < prefill_deadline && !controls.stopped() {
         service_drain(ring, controls);
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -213,10 +210,10 @@ pub fn run(
         // Live codec-quality changes (web UI / restore): re-target the encoder
         // only when the setting actually moved.
         let want_bps = settings.bitrate_kbps() * 1000;
-        if want_bps != enc.bitrate() {
-            if let Err(e) = enc.set_bitrate(want_bps) {
-                tracing::warn!("pacer: bitrate change to {want_bps} failed: {e}");
-            }
+        if want_bps != enc.bitrate()
+            && let Err(e) = enc.set_bitrate(want_bps)
+        {
+            tracing::warn!("pacer: bitrate change to {want_bps} failed: {e}");
         }
 
         controls.sent.fetch_add(1, Ordering::Relaxed);
@@ -320,10 +317,16 @@ mod tests {
         let sink_times = Arc::clone(&times);
         let enc = OpusEncoder::new(crate::audio::encoder::App::Audio, 96_000).unwrap();
         let settings = AudioSettings::new(false, 96);
-        let handle = spawn(Arc::clone(&ring), controls.clone(), enc, settings, move |_| {
-            sink_times.lock().unwrap().push(Instant::now());
-            true
-        });
+        let handle = spawn(
+            Arc::clone(&ring),
+            controls.clone(),
+            enc,
+            settings,
+            move |_| {
+                sink_times.lock().unwrap().push(Instant::now());
+                true
+            },
+        );
 
         std::thread::sleep(Duration::from_millis(700));
         controls.stop();
@@ -339,10 +342,17 @@ mod tests {
         let avg = gaps.iter().sum::<u64>() as f64 / gaps.len() as f64;
         let max = *gaps.iter().max().unwrap();
         drop(ts);
-        println!("pacer: {} frames, avg gap {avg:.1}ms, max {max}ms, underruns {}", stats.sent, stats.underrun_frames);
+        println!(
+            "pacer: {} frames, avg gap {avg:.1}ms, max {max}ms, underruns {}",
+            stats.sent, stats.underrun_frames
+        );
         assert!((18.0..=22.0).contains(&avg), "avg gap {avg:.1}ms off 20ms");
         assert!(max < 45, "max gap {max}ms too big");
-        assert_eq!(stats.underrun_frames, 0, "underruns with steady producer: {}", stats.underrun_frames);
+        assert_eq!(
+            stats.underrun_frames, 0,
+            "underruns with steady producer: {}",
+            stats.underrun_frames
+        );
     }
 
     #[test]
@@ -358,7 +368,10 @@ mod tests {
         ctl2.stop();
         let stats = h.join().unwrap();
         assert!(stats.sent >= 10, "paced too few frames: {}", stats.sent);
-        assert!(stats.underrun_frames >= 10, "empty ring must count underruns");
+        assert!(
+            stats.underrun_frames >= 10,
+            "empty ring must count underruns"
+        );
     }
 
     #[test]
@@ -392,10 +405,16 @@ mod tests {
         let sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
         let sink_sizes = Arc::clone(&sizes);
         let enc = OpusEncoder::new(crate::audio::encoder::App::Audio, 64_000).unwrap();
-        let h = spawn(Arc::clone(&ring), controls.clone(), enc, settings.clone(), move |pkt| {
-            sink_sizes.lock().unwrap().push(pkt.len());
-            true
-        });
+        let h = spawn(
+            Arc::clone(&ring),
+            controls.clone(),
+            enc,
+            settings.clone(),
+            move |pkt| {
+                sink_sizes.lock().unwrap().push(pkt.len());
+                true
+            },
+        );
         std::thread::sleep(Duration::from_millis(400));
         settings.configure(None, Some(384)); // live quality bump
         std::thread::sleep(Duration::from_millis(400));
@@ -409,7 +428,10 @@ mod tests {
         let before = avg(&sizes[..mid.max(1)]);
         let after = avg(&sizes[mid..]);
         println!("live bitrate: before {before:.0} B, after {after:.0} B");
-        assert!(after > before * 1.8, "frame sizes did not grow: {before:.0} -> {after:.0}");
+        assert!(
+            after > before * 1.8,
+            "frame sizes did not grow: {before:.0} -> {after:.0}"
+        );
     }
 
     #[test]

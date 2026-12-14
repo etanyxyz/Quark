@@ -6,8 +6,8 @@
 //! reconnect with exponential backoff (cap 60 s) on failures. Clean shutdown
 //! flushes the audio threads like the Phase 1/3 examples do.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -221,13 +221,22 @@ async fn run(
             }
         }
         let _ = player.send(Command::SetConnection(ConnStatus::Connecting));
-        match session(&opts, &ctl, &player, &backend, audio_rx, &own_dbid_tx, chat.as_mut()).await {
+        match session(
+            &opts,
+            &ctl,
+            &player,
+            &backend,
+            audio_rx,
+            &own_dbid_tx,
+            chat.as_mut(),
+        )
+        .await
+        {
             Ok(end) => {
                 let end = match end {
                     SessionEnd::Gone => {
                         tracing::info!("supervisor: player gone, exiting");
-                        let _ =
-                            player.send(Command::SetConnection(ConnStatus::Disconnected));
+                        let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
                         return;
                     }
                     SessionEnd::WantedDown => LinkEnd::WantedDown,
@@ -247,11 +256,21 @@ async fn run(
                 // A flood-protection ban lengthens with aggressive reconnects:
                 // start slow until it clears, then resume normal escalation.
                 let banned = e.to_string().contains("Banned");
-                let (slept, next) =
-                    advance_backoff(backoff, if banned { LinkEnd::Banned } else { LinkEnd::Failed });
+                let (slept, next) = advance_backoff(
+                    backoff,
+                    if banned {
+                        LinkEnd::Banned
+                    } else {
+                        LinkEnd::Failed
+                    },
+                );
                 tracing::warn!(
                     "supervisor: connect failed ({e:#}), retry in {slept:?}{}",
-                    if banned { " (banned — slowing retries)" } else { "" }
+                    if banned {
+                        " (banned — slowing retries)"
+                    } else {
+                        ""
+                    }
                 );
                 if !slept.is_zero() {
                     tokio::time::sleep(slept).await;
@@ -306,7 +325,8 @@ fn send_chat(
             );
             cmd.write_arg("clid", &own);
             cmd.write_arg("cid", &cid);
-            con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+            con.get_tsproto_client_mut()?
+                .send_packet(cmd.into_packet())?;
         }
     }
     Ok(())
@@ -314,8 +334,8 @@ fn send_chat(
 
 /// Mark an uploaded avatar as current (`client_flag_avatar = md5 hex`).
 fn send_avatar_hash(con: &mut Connection, hash: &str) -> Result<()> {
-    let cmd = ts_bookkeeping::messages::c2s::OutClientUpdateMessage::new(
-        &mut std::iter::once(ts_bookkeeping::messages::c2s::OutClientUpdatePart {
+    let cmd = ts_bookkeeping::messages::c2s::OutClientUpdateMessage::new(&mut std::iter::once(
+        ts_bookkeeping::messages::c2s::OutClientUpdatePart {
             name: None,
             input_muted: None,
             output_muted: None,
@@ -330,9 +350,10 @@ fn send_avatar_hash(con: &mut Connection, hash: &str) -> Result<()> {
             talk_power_request_message: None,
             is_recording: None,
             badges: None,
-        }),
-    );
-    con.get_tsproto_client_mut()?.send_packet(cmd.into_packet())?;
+        },
+    ));
+    con.get_tsproto_client_mut()?
+        .send_packet(cmd.into_packet())?;
     Ok(())
 }
 
@@ -578,11 +599,10 @@ async fn session(
                 // get_state serves both (the own-client row may appear only
                 // after connect).
                 if let Ok(st) = con.get_state() {
-                    if let Some(d) = st.clients.get(&st.own_client).map(|c| c.database_id.0) {
-                        if *own_dbid_tx.borrow() != Some(d) {
+                    if let Some(d) = st.clients.get(&st.own_client).map(|c| c.database_id.0)
+                        && *own_dbid_tx.borrow() != Some(d) {
                             let _ = own_dbid_tx.send(Some(d));
                         }
-                    }
                     whisper_cid = st.clients.get(&st.own_client).map(|c| c.channel.0);
                 }
                 if ctl.shutdown_requested() { break SessionEnd::WantedDown; }

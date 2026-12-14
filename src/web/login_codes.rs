@@ -15,7 +15,10 @@ pub struct CodeStore {
 
 impl CodeStore {
     pub fn new(ttl: Duration) -> Self {
-        Self { ttl, codes: Mutex::new(HashMap::new()) }
+        Self {
+            ttl,
+            codes: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Issue a fresh code like `K7M2-9QXP`.

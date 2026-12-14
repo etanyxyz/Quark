@@ -1,5 +1,11 @@
 //! Shared helpers for the headless TS test clients (tone sender, probe).
 //! Not part of the bot binary — only compiled for `cargo run --example ...`.
+//!
+//! It is a toolkit: different examples use different subsets, and each
+//! example compiles this module on its own, so items unused by one example
+//! are used by another. dead_code fires per compilation unit — hence the
+//! module-wide allow (the `examples/README.md` maps example → gate usage).
+#![allow(dead_code)]
 
 use std::path::Path;
 
@@ -108,8 +114,8 @@ pub fn load_or_create_identity(path: &str) -> Result<Identity> {
     let p = Path::new(path);
     if p.exists() {
         let data = std::fs::read_to_string(p)?;
-        let id: Identity = serde_json::from_str(&data)
-            .with_context(|| format!("bad identity file {path}"))?;
+        let id: Identity =
+            serde_json::from_str(&data).with_context(|| format!("bad identity file {path}"))?;
         tracing::info!("identity loaded from {path}");
         Ok(id)
     } else {

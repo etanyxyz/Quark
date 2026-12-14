@@ -36,7 +36,11 @@ async fn main() -> Result<()> {
     let args = Args::parse("Human")?;
     let mut con = connect_retry(&args, &args.identity, 3).await?;
     wait_init(&mut con).await?;
-    say!("HUMAN joined channel \"{}\" (mute={})", args.channel, args.mute);
+    say!(
+        "HUMAN joined channel \"{}\" (mute={})",
+        args.channel,
+        args.mute
+    );
 
     let started = std::time::Instant::now();
     let deadline = Duration::from_secs(args.seconds);

@@ -21,6 +21,4 @@ pub fn conn_chat_wiring(
 ) -> conn::ChatWiring {
     conn::ChatWiring { events, replies }
 }
-pub use presence::{
-    ChannelSel, PresenceEvent, PresenceMachine, WebQuery, spawn_presence,
-};
+pub use presence::{ChannelSel, PresenceEvent, PresenceMachine, WebQuery, spawn_presence};

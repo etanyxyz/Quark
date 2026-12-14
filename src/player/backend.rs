@@ -201,12 +201,11 @@ impl AudioBackend {
         let finished = shared
             .jobs
             .iter()
-            .all(|j| !j.aborted && j.end_frame().map_or(false, |e| delivered >= e));
+            .all(|j| !j.aborted && j.end_frame().is_some_and(|e| delivered >= e));
         let active = shared
             .jobs
             .iter()
-            .filter(|j| !j.aborted && j.frames_at_start.map_or(false, |s| s <= delivered))
-            .next_back()
+            .rfind(|j| !j.aborted && j.frames_at_start.is_some_and(|s| s <= delivered))
             .cloned();
         match active {
             Some(j) => {
@@ -262,13 +261,15 @@ fn start_decode(job: &QueuedJob, ring: &Arc<PcmRing>) -> Active {
     let start = job.start_secs;
     let handle = std::thread::Builder::new()
         .name("audio-decode".into())
-        .spawn(move || match source::decode_to_ring(&file, start, &r2, &f2) {
-            Ok(stats) => DecodeOutcome { stats, error: None },
-            Err(e) => DecodeOutcome {
-                stats: source::DecodeStats::default(),
-                error: Some(format!("{e:#}")),
+        .spawn(
+            move || match source::decode_to_ring(&file, start, &r2, &f2) {
+                Ok(stats) => DecodeOutcome { stats, error: None },
+                Err(e) => DecodeOutcome {
+                    stats: source::DecodeStats::default(),
+                    error: Some(format!("{e:#}")),
+                },
             },
-        })
+        )
         .expect("spawn decoder thread");
     (job.entry_id, flag, handle)
 }
@@ -319,30 +320,40 @@ fn manager_loop(
 
         // ---- retire a finished decode, then start the next chained job ----
         let mut retired: Option<(EntryId, usize, bool, Option<String>)> = None;
-        if let Some((_, _, h)) = &active {
-            if h.is_finished() {
-                let (id, stop, h) = active.take().unwrap();
-                let _ = stop;
-                retired = Some(match h.join() {
-                    Ok(outcome) => {
-                        if let Some(e) = &outcome.error {
-                            tracing::error!("decode failed for entry {id}: {e}");
-                        }
-                        (id, outcome.stats.frames, outcome.stats.aborted, outcome.error)
+        if let Some((_, _, h)) = &active
+            && h.is_finished()
+        {
+            let (id, stop, h) = active.take().unwrap();
+            let _ = stop;
+            retired = Some(match h.join() {
+                Ok(outcome) => {
+                    if let Some(e) = &outcome.error {
+                        tracing::error!("decode failed for entry {id}: {e}");
                     }
-                    Err(e) => {
-                        // std thread join errors are `Box<dyn Any + Send>`:
-                        // recover the panic payload for a readable message.
-                        let payload = e
-                            .downcast::<String>()
-                            .map(|s| *s)
-                            .or_else(|e| e.downcast::<&str>().map(|s| (*s).to_string()))
-                            .unwrap_or_else(|_| "unknown panic payload".to_string());
-                        tracing::error!("decode thread for entry {id} panicked: {payload}");
-                        (id, 0, true, Some(format!("decode thread panicked: {payload}")))
-                    }
-                });
-            }
+                    (
+                        id,
+                        outcome.stats.frames,
+                        outcome.stats.aborted,
+                        outcome.error,
+                    )
+                }
+                Err(e) => {
+                    // std thread join errors are `Box<dyn Any + Send>`:
+                    // recover the panic payload for a readable message.
+                    let payload = e
+                        .downcast::<String>()
+                        .map(|s| *s)
+                        .or_else(|e| e.downcast::<&str>().map(|s| (*s).to_string()))
+                        .unwrap_or_else(|_| "unknown panic payload".to_string());
+                    tracing::error!("decode thread for entry {id} panicked: {payload}");
+                    (
+                        id,
+                        0,
+                        true,
+                        Some(format!("decode thread panicked: {payload}")),
+                    )
+                }
+            });
         }
         if let Some((id, written, aborted, err)) = retired {
             let mut to_start: Option<QueuedJob> = None;
@@ -369,20 +380,17 @@ fn manager_loop(
                             .jobs
                             .front()
                             .and_then(|f| f.end_frame())
-                            .map_or(false, |e| e <= ring.delivered_frames());
-                        if done && s.jobs.front().map_or(false, |f| f.entry_id != id) {
+                            .is_some_and(|e| e <= ring.delivered_frames());
+                        if done && s.jobs.front().is_some_and(|f| f.entry_id != id) {
                             s.jobs.pop_front();
                         } else {
                             break;
                         }
                     }
-                    if let Some(next) = s
-                        .jobs
-                        .iter_mut()
-                        .find(|j| !j.started && !j.aborted)
-                    {
+                    if let Some(next) = s.jobs.iter_mut().find(|j| !j.started && !j.aborted) {
                         next.started = true;
-                        next.frames_at_start = Some(boundary.unwrap_or_else(|| ring.delivered_frames()));
+                        next.frames_at_start =
+                            Some(boundary.unwrap_or_else(|| ring.delivered_frames()));
                         to_start = Some(next.clone());
                     }
                 }
@@ -631,7 +639,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         // At most one in-flight frame may still pop after the pause flag.
         let after = b.progress().position;
-        let drift = if after >= at_pause { after - at_pause } else { at_pause - after };
+        let drift = after.abs_diff(at_pause);
         assert!(drift <= Duration::from_millis(25), "paused drift {drift:?}");
         b.set_paused(false);
         std::thread::sleep(Duration::from_millis(250));
