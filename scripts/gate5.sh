@@ -46,6 +46,32 @@ wait() {
 	ok "$desc"
 }
 
+# IMP-27: last GATE-alive's track token / position in seconds. Duration's
+# Debug form is a plain seconds float (pos=12.345), and GATE-alive only
+# prints while connected, so the last line before an outage is the
+# pre-outage state.
+alive_track() { grep "GATE-alive" "$LOG" | tail -1 | sed -n 's/.*\(track="[^"]*"\).*/\1/p'; }
+alive_pos() { grep "GATE-alive" "$LOG" | tail -1 | sed -n 's/.*pos=\([0-9][0-9.]*\).*/\1/p'; }
+
+# resume_ok <lo> <hi>: after the LAST reconnect marker, some GATE-alive
+# shows the pre-outage track ($pre_track) at a position within [lo, hi]
+# seconds. Catches both failure classes: restart-from-zero (pos ~ 0) and
+# queue-burn (different track / runaway pos). Only lines after the last
+# "Connecting -> Connected" count, so pre-outage lines can't satisfy it.
+resume_ok() {
+	awk -v pre="$pre_track" -v lo="$1" -v hi="$2" '
+		/GATE-conn Connecting -> Connected/ { last = NR }
+		last && NR > last && /GATE-alive state=Playing/ && match($0, /track="[^"]*"/) {
+			t = substr($0, RSTART, RLENGTH)
+			if (t != pre) next
+			if (match($0, /pos=[0-9][0-9.]*/)) {
+				s = substr($0, RSTART + 4, RLENGTH - 4) + 0
+				if (s >= lo && s <= hi) found = 1
+			}
+		}
+		END { exit !found }' "$LOG"
+}
+
 # stays_down <secs> <desc>: bot must not start any reconnect in this window.
 # Marker-based: a disconnected client lingers in WebQuery clientlist as a
 # ghost row for minutes, so absence-from-list is not a usable down-signal.
@@ -101,7 +127,7 @@ scenario_query() {
 	cleanup
 	prestart_server || return
 	human 1 900 --mute                           # silent audience
-	env PREWARM=1 TS_CHANNEL=$GATECHAN IDLE_GRACE_SECS=8 $BIN/livebot 900 >"$LOG" 2>&1 </dev/null &
+	env PREWARM=1 TS_CHANNEL=$GATECHAN IDLE_GRACE_SECS=8 RESUME_ON_RETURN=true $BIN/livebot 900 >"$LOG" 2>&1 </dev/null &
 	wait 240 "livebot booted (tracks listed)"   'grep -q "GATE-tracks" '"$LOG"
 	wait 240 "prewarm finished"                 'test $(grep -c GATE-prewarm '"$LOG"') -ge 2'
 	wait 60  "presence poller sees muted human" 'test $(gate_humans) -ge 1 && ! bot_present'
@@ -117,6 +143,18 @@ scenario_query() {
 	wait 120 "audio advancing"                  'grep -qE "GATE-alive state=Playing pos=([1-9]|0\.[1-9])" '"$LOG"
 	wait 60  "audible human receives voice"     '[ "$(lastpkts 2)" -gt 0 ]'
 
+	# IMP-27: capture the pre-outage playback state (last GATE-alive
+	# before the audience leaves). The resume assertions below compare
+	# against it: same track, position within a few seconds of the
+	# frozen point — the BUG-10 class (restart-from-zero / queue-burn)
+	# fails one half or the other.
+	local pre_track pre_pos lo hi
+	pre_track=$(alive_track)
+	pre_pos=$(alive_pos)
+	lo=$(awk -v p="$pre_pos" 'BEGIN{printf "%.1f", p-3}')
+	hi=$(awk -v p="$pre_pos" 'BEGIN{printf "%.1f", p+25}')
+	[ -n "$pre_track" ] || bad "no GATE-alive track captured pre-outage"
+
 	human_leave 2                                # graceful exit -> grace -> down
 	wait 20  "human2 left cleanly"              'grep -q "HUMAN left" /tmp/g5h2.log'
 	wait 70  "want_up=false after leave"        'grep -q "GATE-presence want_up=false" '"$LOG"
@@ -124,6 +162,16 @@ scenario_query() {
 	wait 15  "queue intact after disconnect"    'grep -q "GATE-queue-intact len=2" '"$LOG"
 
 	stays_down 40 "stays down for remaining muted human"
+
+	# IMP-27: an audible listener returns — the bot must reconnect and
+	# resume the SAME track in place. RESUME_ON_RETURN=true is forced so
+	# the gate does not depend on the ambient .env.
+	human 3 120
+	wait 40  "returning human triggers want_up" 'grep "GATE-presence" "$LOG" | tail -1 | grep -q "want_up=true"'
+	wait 30  "bot reconnected for returning human" 'bot_present'
+	wait 90  "same track resumed in place"      "resume_ok $lo $hi"
+	human_leave 3
+
 	human_leave 1
 	wait 20  "muted human left cleanly"         'grep -q "HUMAN left" /tmp/g5h1.log'
 
@@ -172,10 +220,18 @@ scenario_backoff() {
 	cleanup
 	prestart_server || return
 	human 1 400
-	env PREWARM=1 TS_CHANNEL=$GATECHAN PRESENCE_MODE=connected IDLE_GRACE_SECS=60 $BIN/livebot 900 >"$LOG" 2>&1 </dev/null &
+	env PREWARM=1 TS_CHANNEL=$GATECHAN PRESENCE_MODE=connected IDLE_GRACE_SECS=60 RESUME_ON_RETURN=true $BIN/livebot 900 >"$LOG" 2>&1 </dev/null &
 	wait 240 "livebot booted"                   'grep -q "GATE-tracks" '"$LOG"
 	wait 60  "bot up before outage"             'bot_present'
 	wait 200 "audio flowing before outage"      'grep -qE "GATE-alive state=Playing pos=([1-9]|0\.[1-9])" '"$LOG"
+	# IMP-27: capture the pre-outage track/pos — a skipped-to/changed
+	# track across an outage is the BUG-10 class this scenario guards.
+	local pre_track pre_pos lo hi
+	pre_track=$(alive_track)
+	pre_pos=$(alive_pos)
+	lo=$(awk -v p="$pre_pos" 'BEGIN{printf "%.1f", p-3}')
+	hi=$(awk -v p="$pre_pos" 'BEGIN{printf "%.1f", p+25}')
+	[ -n "$pre_track" ] || bad "no GATE-alive track captured pre-outage"
 	docker stop ts6-test >/dev/null && note "server stopped at t+${SECONDS}s"
 	wait 25  "bot notices outage"               'grep -q "GATE-conn Connected -> Disconnected" '"$LOG"
 	wait 50  "backoff escalated (>=4s retries)" 'grep -qE "retry in (4s|8s|16s|32s)" '"$LOG"
@@ -184,6 +240,10 @@ scenario_backoff() {
 	# test the LAST conn edge in the whole log plus list visibility.
 	wait 150 "reconnected after outage"         'bot_present && grep "GATE-conn" '"$LOG"' | tail -1 | grep -q "Connecting -> Connected"'
 	wait 15  "queue intact after outage"        'grep -q "GATE-queue-intact len=2" '"$LOG"
+	# IMP-27: the same track (not a restart/queue-burn) must come back,
+	# at a position near the frozen point — the outage pauses without
+	# flushing (#1/#10), so the position survives.
+	wait 90  "same track resumed in place"      "resume_ok $lo $hi"
 	local p0; p0=$(lastpkts 1)
 	wait 60  "voice flows again after outage"   '[ "$(lastpkts 1)" -gt '"$p0"' ]'
 	pkill -x livebot 2>/dev/null

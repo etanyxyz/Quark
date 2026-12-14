@@ -270,10 +270,15 @@ async fn main() -> Result<()> {
             && s.state != PlayState::Stopped
         {
             say!(
-                "GATE-alive state={:?} pos={:?} q={} t={:?}",
+                // track= carries the audible track's title so the gate
+                // scripts can assert same-track resume across outages
+                // (IMP-27); appended after q= so existing pos/state
+                // regexes keep matching.
+                "GATE-alive state={:?} pos={:?} q={} track={:?} t={:?}",
                 s.state,
                 s.position,
                 s.queue.len(),
+                s.current.as_ref().map(|e| e.track.title.clone()),
                 started.elapsed()
             );
         }
