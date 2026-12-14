@@ -93,7 +93,12 @@ pub async fn run(cfg: &Config) -> Result<()> {
     let jf = Arc::new(Jellyfin::connect_retry(cfg, 5, Duration::from_secs(3)).await?);
 
     // --- audio pipeline ---
-    let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // Bounded pacer→supervisor channel (#37): the sink never blocks the
+    // pacer. With the link gate set at the source (supervisor), a backlog
+    // is already impossible; the bound is the safety net — under a
+    // pathological stall the newest packet is dropped (audio glitch)
+    // instead of memory growing without limit.
+    let (ptx, prx) = tokio::sync::mpsc::channel(256);
     let link_up = Arc::new(AtomicBool::new(false));
     let l2 = Arc::clone(&link_up);
     let vol = cfg.default_volume as u32;
@@ -105,7 +110,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
         AudioBackend::spawn(settings.clone(), vol, move |pkt| {
             // Drop while the link is down; keep the pacer alive.
             if l2.load(Ordering::Relaxed) {
-                let _ = ptx.send(pkt.to_vec());
+                let _ = ptx.try_send(pkt.to_vec());
             }
             true
         })?;
@@ -224,6 +229,9 @@ pub async fn run(cfg: &Config) -> Result<()> {
             music_codec: cfg.music_codec,
             settings: settings.clone(),
             idle_grace: Duration::from_secs(cfg.idle_grace_secs),
+            // The supervisor owns this flag now (#37): it flips at the
+            // session boundary, not from the snapshot poll below.
+            link_up: Arc::clone(&link_up),
         },
         player.clone(),
         backend.clone(),
@@ -279,7 +287,8 @@ pub async fn run(cfg: &Config) -> Result<()> {
         }
         let s = player.snapshot();
         if s.connection != prev_conn {
-            link_up.store(s.connection == ConnStatus::Connected, Ordering::Relaxed);
+            // Printing only — the link gate itself is set by the
+            // supervisor at the session boundary (#37).
             println!("WEB-conn {prev_conn:?} -> {:?}", s.connection);
             prev_conn = s.connection;
         }

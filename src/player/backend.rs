@@ -99,6 +99,13 @@ enum Msg {
     /// Silence now: interrupt decode, drain ring, clear jobs.
     Flush,
     Shutdown,
+    /// A decode thread finished (or panicked) and reports its outcome
+    /// (#34): the manager blocks on the channel instead of polling
+    /// `is_finished()` at 200 Hz. `serial` tags the decode *generation*:
+    /// an interrupted decode's message can arrive after a Replace already
+    /// started a new decode — possibly of the same entry (seek,
+    /// Repeat-One) — and only a matching serial retires.
+    Retired(u64, EntryId, DecodeOutcome),
 }
 
 /// Polled by the actor: what audio is currently being delivered.
@@ -110,6 +117,12 @@ pub struct Progress {
     pub position: Duration,
     /// Every queued job fully played and nothing pending.
     pub finished: bool,
+    /// Jobs queued-or-audible and not yet retired (`!aborted &&
+    /// frames_written.is_none()`). The actor's gapless-repeat logic
+    /// (#40) chains a fresh copy of the current file whenever this drops
+    /// below two, so a Repeat::One hand-off never falls through to the
+    /// Replace-restart path (audible gap).
+    pub pending_jobs: usize,
 }
 
 /// Handle for the player actor; cloneable.
@@ -155,7 +168,8 @@ impl AudioBackend {
                 let ring = Arc::clone(&ring);
                 let shared = Arc::clone(&shared);
                 let controls = controls.clone();
-                move || manager_loop(rx, ring, shared, controls)
+                let tx = tx.clone();
+                move || manager_loop(rx, tx, ring, shared, controls)
             })
             .expect("spawn audio manager");
 
@@ -220,6 +234,11 @@ impl AudioBackend {
             .jobs
             .iter()
             .all(|j| !j.aborted && j.end_frame().is_some_and(|e| delivered >= e));
+        let pending_jobs = shared
+            .jobs
+            .iter()
+            .filter(|j| !j.aborted && j.frames_written.is_none())
+            .count();
         let active = shared
             .jobs
             .iter()
@@ -233,12 +252,14 @@ impl AudioBackend {
                     entry_id: Some(j.entry_id),
                     position: Duration::from_secs_f64(pos.min(j.duration_secs)),
                     finished,
+                    pending_jobs,
                 }
             }
             None => Progress {
                 entry_id: None,
                 position: Duration::ZERO,
                 finished,
+                pending_jobs,
             },
         }
     }
@@ -269,31 +290,65 @@ impl BackendThreads {
     }
 }
 
-type Active = (EntryId, Arc<AtomicBool>, JoinHandle<DecodeOutcome>);
+/// (entry, decode generation, stop flag, thread handle). The generation
+/// (#34) tags which decode a `Msg::Retired` belongs to.
+type Active = (EntryId, u64, Arc<AtomicBool>, JoinHandle<()>);
 
-fn start_decode(job: &QueuedJob, ring: &Arc<PcmRing>) -> Active {
+fn start_decode(job: &QueuedJob, ring: &Arc<PcmRing>, serial: u64, tx: Sender<Msg>) -> Active {
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
     let r2 = Arc::clone(ring);
     let file = job.file.clone();
     let start = job.start_secs;
+    let id = job.entry_id;
     let handle = std::thread::Builder::new()
         .name("audio-decode".into())
-        .spawn(
-            move || match source::decode_to_ring(&file, start, &r2, &f2) {
-                Ok(stats) => DecodeOutcome { stats, error: None },
-                Err(e) => DecodeOutcome {
-                    stats: source::DecodeStats::default(),
-                    error: Some(format!("{e:#}")),
-                },
-            },
-        )
+        .spawn(move || {
+            // #34: the thread reports its own retirement, panics included
+            // (catch_unwind) — the payload recovery that used to live in
+            // the manager's `join()` moves here, so the manager never has
+            // to join during normal operation. `interrupt()` still joins
+            // (the synchronous stop before a Replace drain is load-bearing
+            // ordering, not polling).
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                match source::decode_to_ring(&file, start, &r2, &f2) {
+                    Ok(stats) => DecodeOutcome { stats, error: None },
+                    Err(e) => DecodeOutcome {
+                        stats: source::DecodeStats::default(),
+                        error: Some(format!("{e:#}")),
+                    },
+                }
+            }));
+            let outcome = match outcome {
+                Ok(o) => o,
+                Err(p) => {
+                    // std thread panics carry `Box<dyn Any + Send>`:
+                    // recover the payload for a readable message.
+                    let payload = p
+                        .downcast::<String>()
+                        .map(|s| *s)
+                        .or_else(|p| p.downcast::<&'static str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|_| "unknown panic payload".to_string());
+                    tracing::error!("decode thread for entry {id} panicked: {payload}");
+                    DecodeOutcome {
+                        // Same shape as the old join-error path: no frames,
+                        // aborted (clears the queue), diagnosable message.
+                        stats: source::DecodeStats {
+                            aborted: true,
+                            ..Default::default()
+                        },
+                        error: Some(format!("decode thread panicked: {payload}")),
+                    }
+                }
+            };
+            let _ = tx.send(Msg::Retired(serial, id, outcome));
+        })
         .expect("spawn decoder thread");
-    (job.entry_id, flag, handle)
+    (id, serial, flag, handle)
 }
 
 fn interrupt(active: &mut Option<Active>) {
-    if let Some((_, stop, handle)) = active.take() {
+    if let Some((_, _, stop, handle)) = active.take() {
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
     }
@@ -312,144 +367,187 @@ fn queued(job: PlayJob, started: bool, frames_at_start: Option<usize>) -> Queued
     }
 }
 
+/// Delivered-space anchor for a job whose samples are not queued yet:
+/// everything already decoded must be popped before the new job's first
+/// sample, so the anchor is the write boundary of the last finished job
+/// (a job's samples occupy delivered `[fa, fa + written)`) — or the
+/// current delivered count when nothing is buffered.
+///
+/// `delivered_frames()` alone is wrong whenever the ring still holds
+/// unplayed samples of finished jobs — which is exactly the gapless
+/// repeat case (#40): the re-chain arrives while the retiring job's
+/// decoded tail is still buffered, and anchoring at `delivered` made
+/// progress() attribute the buffered audio to the new job (position
+/// clamped at the track end, never wrapping).
+fn next_anchor(s: &Shared, ring: &PcmRing) -> usize {
+    s.jobs
+        .iter()
+        .filter(|j| !j.aborted)
+        .filter_map(|j| j.end_frame())
+        .max()
+        .unwrap_or_else(|| ring.delivered_frames())
+}
+
 fn manager_loop(
     rx: Receiver<Msg>,
+    tx: Sender<Msg>,
     ring: Arc<PcmRing>,
     shared: Arc<Mutex<Shared>>,
     controls: PacerControls,
 ) {
     let mut active: Option<Active> = None;
+    // Decode generation counter (#34): every start_decode gets the next
+    // value; a Retired only retires the matching generation.
+    let mut serial: u64 = 0;
 
     macro_rules! handle {
         ($msg:expr) => {
-            handle_msg($msg, &mut active, &ring, &shared, &controls)
+            handle_msg(
+                $msg,
+                &mut active,
+                &ring,
+                &shared,
+                &controls,
+                &tx,
+                &mut serial,
+            )
+        };
+    }
+
+    // Start the next queued job when nothing is decoding. Replaces the old
+    // per-iteration idle branch: called after every message and retirement
+    // instead of polling for it.
+    macro_rules! maybe_start {
+        () => {
+            if active.is_none() {
+                let qj = {
+                    let mut s = shared.lock().unwrap();
+                    // Anchor at the write boundary, not at `delivered`:
+                    // the ring may still hold unplayed samples of finished
+                    // jobs (the gapless-repeat case, #40). Computed before
+                    // the mutable walk to keep the borrows disjoint.
+                    let anchor = next_anchor(&s, &ring);
+                    s.jobs
+                        .iter_mut()
+                        .find(|j| !j.started && !j.aborted)
+                        .map(|j| {
+                            j.started = true;
+                            if j.frames_at_start.is_none() {
+                                j.frames_at_start = Some(anchor);
+                            }
+                            j.clone()
+                        })
+                };
+                if let Some(j) = qj {
+                    serial += 1;
+                    active = Some(start_decode(&j, &ring, serial, tx.clone()));
+                }
+            }
         };
     }
 
     loop {
-        // ---- control messages first ----
-        let mut quit = false;
-        while let Ok(msg) = rx.try_recv() {
-            quit |= handle!(msg);
-        }
-        if quit {
-            break;
-        }
+        // Block for the next event — a control message or a decode
+        // retirement. No polling: the hot 5 ms idle loop is gone (#34).
+        let msg = match rx.recv() {
+            Ok(m) => m,
+            // Every AudioBackend handle dropped: nothing left to serve.
+            Err(_) => break,
+        };
+        match msg {
+            Msg::Shutdown => break,
+            Msg::Retired(serial_no, id, outcome) => {
+                // Only the *current* generation retires: an interrupted
+                // decode's message may arrive after a Replace already
+                // started a new decode — possibly of the same entry.
+                if !active
+                    .as_ref()
+                    .is_some_and(|(a, ser, _, _)| *a == id && *ser == serial_no)
+                {
+                    continue;
+                }
+                active = None;
+                if let Some(e) = &outcome.error {
+                    tracing::error!("decode failed for entry {id}: {e}");
+                }
+                let written = outcome.stats.frames;
+                let aborted = outcome.stats.aborted;
+                let err = outcome.error;
 
-        // ---- retire a finished decode, then start the next chained job ----
-        let mut retired: Option<(EntryId, usize, bool, Option<String>)> = None;
-        if let Some((_, _, h)) = &active
-            && h.is_finished()
-        {
-            let (id, stop, h) = active.take().unwrap();
-            let _ = stop;
-            retired = Some(match h.join() {
-                Ok(outcome) => {
-                    if let Some(e) = &outcome.error {
-                        tracing::error!("decode failed for entry {id}: {e}");
-                    }
-                    (
-                        id,
-                        outcome.stats.frames,
-                        outcome.stats.aborted,
-                        outcome.error,
-                    )
-                }
-                Err(e) => {
-                    // std thread join errors are `Box<dyn Any + Send>`:
-                    // recover the panic payload for a readable message.
-                    let payload = e
-                        .downcast::<String>()
-                        .map(|s| *s)
-                        .or_else(|e| e.downcast::<&str>().map(|s| (*s).to_string()))
-                        .unwrap_or_else(|_| "unknown panic payload".to_string());
-                    tracing::error!("decode thread for entry {id} panicked: {payload}");
-                    (
-                        id,
-                        0,
-                        true,
-                        Some(format!("decode thread panicked: {payload}")),
-                    )
-                }
-            });
-        }
-        if let Some((id, written, aborted, err)) = retired {
-            let mut to_start: Option<QueuedJob> = None;
-            {
-                let mut s = shared.lock().unwrap();
-                if let Some(e) = &err {
-                    s.decode_errors.push((id, e.clone()));
-                }
                 let mut boundary = None;
-                if let Some(j) = s.jobs.iter_mut().find(|j| j.entry_id == id) {
-                    j.frames_written = Some(written);
-                    j.aborted = aborted;
-                    if !aborted {
-                        boundary = j.frames_at_start.map(|a| a + written);
+                {
+                    let mut s = shared.lock().unwrap();
+                    if let Some(e) = &err {
+                        s.decode_errors.push((id, e.clone()));
                     }
-                }
-                if aborted {
-                    s.jobs.clear();
-                } else {
-                    // Prune jobs fully played, keeping at least the just-
-                    // finished one so progress() can still attribute audio.
-                    while s.jobs.len() > 1 {
-                        let done = s
-                            .jobs
-                            .front()
-                            .and_then(|f| f.end_frame())
-                            .is_some_and(|e| e <= ring.delivered_frames());
-                        if done && s.jobs.front().is_some_and(|f| f.entry_id != id) {
-                            s.jobs.pop_front();
-                        } else {
-                            break;
+                    // Attribute the outcome to the job that was *decoded*,
+                    // not merely the first with this entry_id: under
+                    // gapless repeat (#40) several jobs share one id, and
+                    // the retiring one is always the started-but-unwritten
+                    // job (the manager runs one decode at a time).
+                    if let Some(j) = s
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.started && j.frames_written.is_none())
+                    {
+                        j.frames_written = Some(written);
+                        j.aborted = aborted;
+                        if !aborted {
+                            boundary = j.frames_at_start.map(|a| a + written);
                         }
                     }
-                    if let Some(next) = s.jobs.iter_mut().find(|j| !j.started && !j.aborted) {
-                        next.started = true;
-                        next.frames_at_start =
-                            Some(boundary.unwrap_or_else(|| ring.delivered_frames()));
-                        to_start = Some(next.clone());
-                    }
-                }
-            }
-            if let Some(qj) = to_start {
-                active = Some(start_decode(&qj, &ring));
-            }
-        }
-
-        // ---- idle: a chained job may have arrived while nothing played ----
-        if active.is_none() {
-            let qj = {
-                let mut s = shared.lock().unwrap();
-                s.jobs
-                    .iter_mut()
-                    .find(|j| !j.started && !j.aborted)
-                    .map(|j| {
-                        j.started = true;
-                        if j.frames_at_start.is_none() {
-                            j.frames_at_start = Some(ring.delivered_frames());
+                    if aborted {
+                        s.jobs.clear();
+                    } else {
+                        // Prune jobs fully played, keeping at least the
+                        // just-finished one so progress() can still
+                        // attribute audio — *unless* a later job has
+                        // already taken over (its frames_at_start is at
+                        // or behind the delivered count), which is the
+                        // gapless-repeat case (#40): several jobs share
+                        // one entry_id there, so the id check alone would
+                        // wedge the deque and grow it by one job per
+                        // repeat forever.
+                        while s.jobs.len() > 1 {
+                            let done = s
+                                .jobs
+                                .front()
+                                .and_then(|f| f.end_frame())
+                                .is_some_and(|e| e <= ring.delivered_frames());
+                            if !done {
+                                break;
+                            }
+                            let next_took_over = s.jobs.get(1).is_some_and(|n| {
+                                !n.aborted
+                                    && n.frames_at_start
+                                        .is_some_and(|fs| fs <= ring.delivered_frames())
+                            });
+                            if s.jobs.front().is_some_and(|f| f.entry_id != id) || next_took_over {
+                                s.jobs.pop_front();
+                            } else {
+                                break;
+                            }
                         }
-                        j.clone()
-                    })
-            };
-            if let Some(j) = qj {
-                active = Some(start_decode(&j, &ring));
-            }
-        }
-
-        // ---- block when truly idle, else poll ----
-        if active.is_none() && shared.lock().unwrap().jobs.iter().all(|j| j.started) {
-            match rx.recv() {
-                Ok(msg) => {
-                    if handle!(msg) {
-                        break;
+                        // Gapless hand-off point: pre-anchor the next
+                        // chained job to this one's end frame; the actual
+                        // start happens in maybe_start! below.
+                        if let Some(next) = s.jobs.iter_mut().find(|j| !j.started && !j.aborted) {
+                            next.frames_at_start =
+                                Some(boundary.unwrap_or_else(|| ring.delivered_frames()));
+                        }
                     }
                 }
-                Err(_) => break,
+                maybe_start!();
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(5));
+            msg => {
+                if handle!(msg) {
+                    break;
+                }
+                // A Chain that arrived while idle (or a Drop that freed
+                // the queue) may have work now; Replace/Flush already
+                // set/cleared `active` themselves.
+                maybe_start!();
+            }
         }
     }
     interrupt(&mut active);
@@ -461,9 +559,13 @@ fn handle_msg(
     ring: &Arc<PcmRing>,
     shared: &Mutex<Shared>,
     controls: &PacerControls,
+    tx: &Sender<Msg>,
+    serial: &mut u64,
 ) -> bool {
     match msg {
         Msg::Shutdown => true,
+        // Handled in the manager loop (it breaks the loop itself).
+        Msg::Retired(..) => false,
         Msg::Replace(job) => {
             interrupt(active);
             // Publish the job *before* the drain handshake: while the
@@ -485,25 +587,19 @@ fn handle_msg(
                     j.frames_at_start = Some(base);
                 }
             }
-            *active = Some(start_decode(&qj, ring));
+            *serial += 1;
+            *active = Some(start_decode(&qj, ring, *serial, tx.clone()));
             false
         }
         Msg::Chain(job) => {
+            // fa stays None: the anchor is assigned when the job becomes
+            // the next to play — by the retire pre-handler (write
+            // boundary of the job being retired) or by maybe_start! (same
+            // boundary via next_anchor). Anchoring at `delivered` here
+            // would be wrong whenever the ring still holds unplayed
+            // samples of finished jobs — the gapless-repeat case (#40).
             let mut s = shared.lock().unwrap();
-            let idle = active.is_none()
-                && s.jobs
-                    .iter()
-                    .all(|j| j.frames_written.is_some() || j.aborted);
-            let qj = queued(
-                job,
-                false,
-                if idle {
-                    Some(ring.delivered_frames())
-                } else {
-                    None
-                },
-            );
-            s.jobs.push_back(qj);
+            s.jobs.push_back(queued(job, false, None));
             false
         }
         Msg::Drop(id) => {

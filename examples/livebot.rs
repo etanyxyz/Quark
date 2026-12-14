@@ -83,7 +83,9 @@ async fn main() -> Result<()> {
     }
 
     // --- audio pipeline ---
-    let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // Bounded pacer→supervisor channel (#37): try_send never blocks the
+    // pacer; drop-newest under a pathological stall.
+    let (ptx, prx) = tokio::sync::mpsc::channel(256);
     let link_up = Arc::new(AtomicBool::new(false));
     let l2 = Arc::clone(&link_up);
     let vol = cfg.default_volume as u32;
@@ -92,7 +94,7 @@ async fn main() -> Result<()> {
         AudioBackend::spawn(settings.clone(), vol, move |pkt| {
             // Drop while the link is down; keep the pacer alive.
             if l2.load(Ordering::Relaxed) {
-                let _ = ptx.send(pkt.to_vec());
+                let _ = ptx.try_send(pkt.to_vec());
             }
             true
         })?;
@@ -204,6 +206,9 @@ async fn main() -> Result<()> {
             music_codec: cfg.music_codec,
             settings: settings.clone(),
             idle_grace: Duration::from_secs(cfg.idle_grace_secs),
+            // Link gate owned by the supervisor (#37); the gate watcher
+            // below keeps printing GATE-conn but no longer stores the flag.
+            link_up: Arc::clone(&link_up),
         },
         player.clone(),
         backend.clone(),
@@ -273,10 +278,8 @@ async fn main() -> Result<()> {
             );
         }
         if s.connection != prev_conn {
-            link_up.store(
-                s.connection == quark::player::ConnStatus::Connected,
-                Ordering::Relaxed,
-            );
+            // Printing/asserting only — the link gate is set by the
+            // supervisor at the session boundary (#37).
             say!(
                 "GATE-conn {prev_conn:?} -> {:?} t={:?}",
                 s.connection,

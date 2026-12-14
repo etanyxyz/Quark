@@ -602,7 +602,10 @@ mod tests {
             },
         ];
         let q = queue_line(&s, 1);
-        assert!(q.contains("1) Second") && q.contains("[+1 more]"), "pending-switch total: {q}");
+        assert!(
+            q.contains("1) Second") && q.contains("[+1 more]"),
+            "pending-switch total: {q}"
+        );
 
         s.current = None;
         s.queue.clear();

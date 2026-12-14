@@ -51,6 +51,12 @@ pub struct SupervisorOpts {
     /// Query mode only: seconds without humans before the bot may disconnect
     /// (presence task decides; the supervisor honours `up` flips).
     pub idle_grace: Duration,
+    /// Link-state flag owned by the supervisor (#37): `true` from the moment
+    /// the session is live, `false` the moment it ends. The pacer's sink
+    /// reads it to gate encoding — set at the source, not polled from a
+    /// snapshot loop, so no stale audio can pile up between disconnect and
+    /// gate flip.
+    pub link_up: Arc<AtomicBool>,
 }
 
 /// Chat plumbing handed to the supervisor: inbound commands go in `events`,
@@ -77,12 +83,18 @@ pub struct SupervisorHandle {
     /// Manual override from the web GUI: -1 = follow presence, 0 = force down,
     /// 1 = force up. Overrides stay until replaced (or cleared).
     manual: Arc<std::sync::atomic::AtomicI8>,
+    /// Generation counter bumped by every intent change (#33). The
+    /// supervisor's idle path blocks on a receiver of this instead of
+    /// polling; `watch` holds the current value, so a change landing
+    /// mid-announce cannot be missed.
+    intent: watch::Sender<u64>,
 }
 
 impl SupervisorHandle {
     /// Presence engine: ask the bot to be connected (query mode).
     pub fn set_want_up(&self, v: bool) {
         self.up.store(v, Ordering::SeqCst);
+        self.bump_intent();
     }
 
     /// Web override: `Some(true)` stay up, `Some(false)` stay down,
@@ -94,6 +106,20 @@ impl SupervisorHandle {
             Some(true) => 1,
         };
         self.manual.store(code, Ordering::SeqCst);
+        self.bump_intent();
+    }
+
+    /// Wake anyone blocked in [`SupervisorHandle::intent_rx`]. Bumping the
+    /// generation (rather than sending the intent itself) keeps every wake
+    /// distinct even when the value did not change.
+    fn bump_intent(&self) {
+        let g = *self.intent.borrow();
+        let _ = self.intent.send(g.wrapping_add(1));
+    }
+
+    /// Subscribe to intent changes (#33): one receiver per waiting task.
+    pub fn intent_rx(&self) -> watch::Receiver<u64> {
+        self.intent.subscribe()
     }
 
     pub fn override_state(&self) -> Option<bool> {
@@ -123,14 +149,15 @@ impl SupervisorHandle {
     }
 }
 
-/// Spawn the supervisor. `audio_rx` carries Opus packets from the pacer sink;
+/// Spawn the supervisor. `audio_rx` carries Opus packets from the pacer sink
+/// (bounded — the sink never blocks; see the assembly's `try_send`);
 /// the `own_dbid` sender reports the bot's client database id to the presence
 /// poller so it can exclude itself.
 pub fn spawn_supervisor(
     opts: SupervisorOpts,
     player: PlayerHandle,
     backend: AudioBackend,
-    mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut audio_rx: mpsc::Receiver<Vec<u8>>,
     own_dbid_tx: watch::Sender<Option<u64>>,
     chat: Option<ChatWiring>,
 ) -> (SupervisorHandle, tokio::task::JoinHandle<()>) {
@@ -138,6 +165,7 @@ pub fn spawn_supervisor(
         up: Arc::new(AtomicBool::new(opts.mode == PresenceMode::Connected)),
         shutdown: Arc::new(AtomicBool::new(false)),
         manual: Arc::new(std::sync::atomic::AtomicI8::new(-1)),
+        intent: watch::channel(0).0,
     };
     let ctl = handle.clone();
     let task = tokio::spawn(async move {
@@ -204,11 +232,18 @@ async fn run(
     ctl: SupervisorHandle,
     player: PlayerHandle,
     backend: AudioBackend,
-    audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    audio_rx: &mut mpsc::Receiver<Vec<u8>>,
     own_dbid_tx: watch::Sender<Option<u64>>,
     mut chat: Option<ChatWiring>,
 ) {
     let mut backoff = BACKOFF_MIN;
+    // #33: one receiver for the idle wait; the handle keeps the sender
+    // alive for the whole task, so `changed()` only errs if the handle is
+    // dropped from every owner.
+    let mut intent_rx = ctl.intent_rx();
+    // #33: the down state is announced on the *edge* only — presence flips
+    // a few times a day, not at the poll rate.
+    let mut down_announced = false;
     loop {
         if ctl.shutdown_requested() {
             tracing::info!("supervisor: shutdown");
@@ -217,15 +252,24 @@ async fn run(
         }
         // Query mode: wait until presence says humans are here.
         if opts.mode == PresenceMode::Query {
-            let want = ctl.want_up();
-            let _ = player.send(Command::SetPresence(if want {
-                Presence::Occupied
+            if ctl.want_up() {
+                let _ = player.send(Command::SetPresence(Presence::Occupied));
+                down_announced = false;
             } else {
-                Presence::Empty
-            }));
-            if !want {
-                let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !down_announced {
+                    let _ = player.send(Command::SetPresence(Presence::Empty));
+                    let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
+                    down_announced = true;
+                }
+                // Block until the intent changes (presence flip, web
+                // override, shutdown — all bump the watch generation). The
+                // effective want is re-read fresh after every wake; a flip
+                // that lands while announcing above is already reflected in
+                // the watch value, so no wakeup can be missed.
+                if intent_rx.changed().await.is_err() {
+                    tracing::info!("supervisor: handle dropped, exiting");
+                    return;
+                }
                 continue;
             }
         }
@@ -242,6 +286,9 @@ async fn run(
         .await
         {
             Ok(end) => {
+                // Link is over: gate the pacer at the source, before any
+                // backoff sleep (#37).
+                opts.link_up.store(false, Ordering::Relaxed);
                 let end = match end {
                     SessionEnd::Gone => {
                         tracing::info!("supervisor: player gone, exiting");
@@ -393,7 +440,7 @@ async fn session(
     ctl: &SupervisorHandle,
     player: &PlayerHandle,
     backend: &AudioBackend,
-    audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    audio_rx: &mut mpsc::Receiver<Vec<u8>>,
     own_dbid_tx: &watch::Sender<Option<u64>>,
     chat: Option<&mut ChatWiring>,
 ) -> Result<SessionEnd> {
@@ -436,6 +483,9 @@ async fn session(
     let own = own_client_dbid(&con);
     let _ = own_dbid_tx.send(own);
     tracing::info!("supervisor: connected to {addr} (own dbid {own:?})");
+    // Link state at the source (#37): the pacer's sink sees the flip the
+    // moment the session is live — no snapshot poll in between.
+    opts.link_up.store(true, Ordering::Relaxed);
     let _ = player.send(Command::SetConnection(ConnStatus::Connected));
     if opts.resume_on_return {
         let _ = player.send(Command::ResyncAfterReturn);

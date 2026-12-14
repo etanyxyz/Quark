@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use futures::stream::{self, StreamExt};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -250,26 +251,58 @@ impl WebQuery {
             .into_iter()
             .filter(|c| self.row_is_human(c, exclude_dbids, cid))
             .collect::<Vec<_>>();
+        // Pipeline the per-client clientinfo calls, up to 8 in flight (#32:
+        // one clientlist + N serial clientinfo round-trips per poll was
+        // chatty on busier servers). The fail-the-poll semantics are kept:
+        // any leg's error fails the whole count (never guess), a client
+        // that left between the two calls (empty body) simply doesn't
+        // count.
+        // Collected into a Vec first: a lazy Map over slice::Iter trips
+        // the "Iterator is not general enough" HRTB error once the stream
+        // is pinned inside the spawned task.
+        let futs: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let clid = num_of(r, "clid")
+                    .or_else(|| num_of(r, "client_id"))
+                    .unwrap_or(0);
+                async move {
+                    let info = self
+                        .command(&format!("clientinfo?clid={clid}"))
+                        .await
+                        .with_context(|| format!("clientinfo clid={clid}"));
+                    (r, clid, info)
+                }
+            })
+            .collect();
         let mut n = 0u64;
-        for r in &rows {
-            let clid = num_of(r, "clid")
-                .or_else(|| num_of(r, "client_id"))
-                .unwrap_or(0);
-            let info = self
-                .command(&format!("clientinfo?clid={clid}"))
-                .await
-                .with_context(|| format!("clientinfo clid={clid}"))?;
-            // Empty body = the client left between the two calls: not here.
-            let muted = info
-                .first()
-                .is_some_and(|v| num_of(v, "client_input_muted") == Some(1));
-            tracing::debug!(
-                "presence row: clid={clid} muted={muted} nick={:?}",
-                str_of(r, "client_nickname")
-            );
-            if !muted && !info.is_empty() {
-                n += 1;
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut pipelined = std::pin::pin!(stream::iter(futs).buffer_unordered(8));
+        while let Some((r, clid, info)) = pipelined.next().await {
+            match info {
+                Ok(info) => {
+                    // Empty body = the client left between the two calls:
+                    // not here.
+                    let muted = info
+                        .first()
+                        .is_some_and(|v| num_of(v, "client_input_muted") == Some(1));
+                    tracing::debug!(
+                        "presence row: clid={clid} muted={muted} nick={:?}",
+                        str_of(r, "client_nickname")
+                    );
+                    if !muted && !info.is_empty() {
+                        n += 1;
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         Ok(n)
     }

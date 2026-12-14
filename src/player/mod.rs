@@ -817,9 +817,48 @@ impl Actor {
         self.prefetched
             .retain(|id, _| Some(*id) == cur_id || Some(*id) == next_id);
 
-        // Prefetch + chain the upcoming entry. Chained audio starts exactly
-        // when the running decode retires — the gapless hand-off point.
-        if let Some(next_id) = self.upcoming() {
+        // Gapless repeat (#40): Repeat::One keeps *two* live jobs of the
+        // current file so the hand-off at run-out is a seamless backend
+        // chain instead of the Replace restart (an audible ~100-300 ms
+        // gap). Driven by `pending_jobs`, not the `chained` set: several
+        // jobs share one entry_id here, and the set's retire-removal
+        // deliberately skips the audible current entry. Repeat::All on a
+        // single-entry queue degenerates to the same case (peek_next wraps
+        // onto the current entry) and gets the same treatment — chaining
+        // it through the set instead could wedge the run-out guard.
+        let cur_id = self.queue.current().map(|e| e.id);
+        let self_repeat = match self.queue.repeat() {
+            RepeatMode::One => true,
+            RepeatMode::All => cur_id.is_some() && self.queue.peek_next() == cur_id,
+            RepeatMode::Off => false,
+        };
+        // Set when this tick queued a repeat job: `p` was sampled before
+        // the chain landed, so its `finished` is stale — the run-out
+        // guard below must not fire on it (#40).
+        let mut repeat_chained = false;
+        if self_repeat
+            && self.pending_play.is_none()
+            // The file must already be loaded: before the first
+            // replace_with there is nothing to re-chain.
+            && let Some((fid, file)) = &self.current_file
+            && Some(*fid) == cur_id
+            && p.pending_jobs < 2
+        {
+            tracing::debug!(
+                "player: repeat chain entry {fid} (pending={})",
+                p.pending_jobs
+            );
+            self.backend.chain(PlayJob {
+                entry_id: *fid,
+                file: (**file).clone(),
+                start_secs: 0.0,
+                duration_secs: self.entry_duration(*fid),
+            });
+            repeat_chained = true;
+        } else if let Some(next_id) = self.upcoming() {
+            // Prefetch + chain the upcoming entry. Chained audio starts
+            // exactly when the running decode retires — the gapless
+            // hand-off point.
             if !self.prefetched.contains_key(&next_id) {
                 if self.remaining_secs(&p) < PREFETCH_SECS {
                     self.start_fetch(next_id);
@@ -848,6 +887,7 @@ impl Actor {
         // (not yet started) state, not an ended track. Same for a restored
         // pause: there is no job to finish.
         if self.resume_at.is_none()
+            && !repeat_chained
             && p.finished
             && self.pending_play.is_none()
             && self.chained.is_empty()
@@ -1235,6 +1275,90 @@ mod tests {
         c.h.send(Command::Resume).unwrap();
         let s3 = wait_for(&c.h, 1000, |s| s.state == PlayState::Playing).await;
         assert!(s3.position >= Duration::from_millis(500));
+        c.h.send(Command::Stop).unwrap();
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeat_one_chains_seamlessly_without_stall() {
+        // #40: Repeat::One must chain a second job of the same file —
+        // the run-out hand-off may not fall through to the Replace
+        // restart (which drains the ring: an audible gap + underrun
+        // silence-fill at every repeat).
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 0.4)],
+            start: 0,
+        })
+        .unwrap();
+        c.h.send(Command::Repeat {
+            mode: RepeatMode::One,
+        })
+        .unwrap();
+        wait_for(&c.h, 1000, |s| s.state == PlayState::Playing).await;
+        // Warm-up preroll may legitimately underrun; measure from here,
+        // across two 0.4 s track boundaries.
+        let u0 = c._b.stats().1;
+        let mut saw_wrap = false;
+        let mut last = c.h.snapshot().position;
+        let deadline = Instant::now() + Duration::from_millis(1400);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let s = c.h.snapshot();
+            assert_eq!(s.state, PlayState::Playing, "repeat stalled playback");
+            assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
+            if s.position < last {
+                saw_wrap = true; // 0.4 -> 0: the repeat fired
+            }
+            last = s.position;
+        }
+        assert!(saw_wrap, "track never repeated");
+        let underruns = c._b.stats().1 - u0;
+        // The old restart path drains the ring at every boundary: ~1-3
+        // underrun events (960-frame silence fills) per repeat. A
+        // seamless chain keeps the ring fed: allow a few stray frames.
+        assert!(
+            underruns < 100,
+            "repeat hand-off underran {underruns} frames (audible gap)"
+        );
+        c.h.send(Command::Stop).unwrap();
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeat_all_single_entry_keeps_playing() {
+        // Repeat::All on a one-track queue: peek_next wraps onto the
+        // current entry. That must take the seamless repeat path (#40),
+        // not the `chained`-set chain (whose retire-removal skips the
+        // audible current entry — wedging the run-out guard for good).
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 0.3)],
+            start: 0,
+        })
+        .unwrap();
+        c.h.send(Command::Repeat {
+            mode: RepeatMode::All,
+        })
+        .unwrap();
+        wait_for(&c.h, 1000, |s| s.state == PlayState::Playing).await;
+        let mut last = c.h.snapshot().position;
+        let mut wraps = 0;
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let s = c.h.snapshot();
+            assert_eq!(s.state, PlayState::Playing, "All+single stalled");
+            assert_eq!(s.current.as_ref().map(|e| e.id), Some(1));
+            if s.position < last {
+                wraps += 1;
+            }
+            last = s.position;
+        }
+        assert!(
+            wraps >= 1,
+            "single-entry Repeat::All stalled (wraps={wraps})"
+        );
         c.h.send(Command::Stop).unwrap();
         c.t.shutdown();
     }
