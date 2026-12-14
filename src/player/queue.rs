@@ -1,6 +1,8 @@
 //! Pure playback-queue logic (PLAN.md Phase 4): insertion modes, shuffle,
 //! repeat, next/prev history. No I/O — everything here is unit-testable.
 
+use std::collections::HashMap;
+
 use crate::jellyfin::models::Track;
 
 pub type EntryId = u64;
@@ -33,10 +35,11 @@ pub enum RepeatMode {
 }
 
 /// The queue plus its modes. `order` holds `EntryId`s in playback sequence;
-/// `entries` is the id-keyed store. The cursor indexes `order`.
+/// `entries` is the id-keyed store (a map: lookups on the publish path are
+/// O(1), #24). The cursor indexes `order`.
 #[derive(Debug, Clone)]
 pub struct PlayQueue {
-    entries: Vec<QueueEntry>,
+    entries: HashMap<EntryId, QueueEntry>,
     next_id: EntryId,
     order: Vec<EntryId>,
     cursor: usize,
@@ -52,7 +55,7 @@ pub struct PlayQueue {
 impl PlayQueue {
     pub fn new(seed: u64) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: HashMap::new(),
             next_id: 1,
             order: Vec::new(),
             cursor: 0,
@@ -95,7 +98,11 @@ impl PlayQueue {
                 self.rebuild_order_keeping_current(cur);
             } else {
                 // Restore insertion order, keeping the audible track current.
-                self.order = self.entries.iter().map(|e| e.id).collect();
+                // `entries` is a map, so rebuild from ascending ids — they
+                // are monotonic and never reused, hence insertion order (#24).
+                self.order = (1..self.next_id)
+                    .filter(|id| self.entries.contains_key(id))
+                    .collect();
                 self.cursor = cur.and_then(|c| self.position_of_id(c)).unwrap_or(0);
             }
         }
@@ -153,7 +160,7 @@ impl PlayQueue {
     fn make_entry(&mut self, track: Track) -> EntryId {
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.push(QueueEntry { id, track });
+        self.entries.insert(id, QueueEntry { id, track });
         id
     }
 
@@ -231,14 +238,26 @@ impl PlayQueue {
 
     pub fn current(&self) -> Option<&QueueEntry> {
         let id = self.current_id()?;
-        self.entries.iter().find(|e| e.id == id)
+        self.entries.get(&id)
     }
 
-    /// Entries in playback order (for snapshots).
+    /// One entry by id — direct map lookup, no order scan (#24).
+    pub fn entry(&self, id: EntryId) -> Option<&QueueEntry> {
+        self.entries.get(&id)
+    }
+
+    /// The playback order as ids — borrowed, for cheap structural compares
+    /// (#24; the snapshot path still needs the owned [`ordered`]).
+    pub fn ids_in_order(&self) -> impl Iterator<Item = EntryId> + '_ {
+        self.order.iter().copied()
+    }
+
+    /// Entries in playback order (for snapshots). O(n) map hits — the
+    /// clones are inherent: [`crate::player::Snapshot`] owns its queue.
     pub fn ordered(&self) -> Vec<QueueEntry> {
         self.order
             .iter()
-            .filter_map(|id| self.entries.iter().find(|e| e.id == *id))
+            .filter_map(|id| self.entries.get(id))
             .cloned()
             .collect()
     }
@@ -330,7 +349,7 @@ impl PlayQueue {
         };
         let was_current = pos == self.cursor;
         self.order.remove(pos);
-        self.entries.retain(|e| e.id != id);
+        self.entries.remove(&id);
         self.history.retain(|&h| h != id);
         if pos < self.cursor {
             self.cursor -= 1;
@@ -569,5 +588,22 @@ mod tests {
         q.advance_manual(); // 3, history [1,2]
         q.remove(2); // history entry gone
         assert_eq!(q.back(), Some(1)); // skips removed 2, lands on 1
+    }
+
+    #[test]
+    fn shuffle_off_restores_insertion_order_after_removals() {
+        // `entries` is a HashMap (#24): turning shuffle off must rebuild the
+        // order from ascending ids (insertion order), not hash order.
+        let mut q = PlayQueue::new(5);
+        q.push_end(vec![track(1), track(2), track(3)]);
+        q.remove(2);
+        q.set_shuffle(true);
+        q.set_shuffle(false);
+        assert_eq!(ids(&q), vec![1, 3]);
+        // Single-entry lookups agree with the ordered view.
+        for e in q.ordered() {
+            assert_eq!(q.entry(e.id).unwrap().track.title, e.track.title);
+        }
+        assert!(q.entry(999).is_none());
     }
 }

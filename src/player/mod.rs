@@ -819,7 +819,9 @@ impl Actor {
     }
 
     fn find_entry(&self, id: EntryId) -> Option<QueueEntry> {
-        self.queue.ordered().into_iter().find(|e| e.id == id)
+        // Direct map lookup — used to rebuild the *whole* ordered vec (with
+        // full Track clones) for every single lookup (#24).
+        self.queue.entry(id).cloned()
     }
 
     /// Publish when anything observable changed, or the position moved > 0.25 s.
@@ -865,7 +867,7 @@ impl Actor {
             || cur.queue
                 .iter()
                 .map(|e| e.id)
-                .ne(self.queue.ordered().iter().map(|e| e.id));
+                .ne(self.queue.ids_in_order());
         let pos_moved = {
             let diff = position.max(cur.position) - position.min(cur.position);
             diff >= Duration::from_millis(250) || structural
