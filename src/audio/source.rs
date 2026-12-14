@@ -58,7 +58,7 @@ pub struct EncodedFile {
 
 /// Open bytes with symphonia and return the input format params, or
 /// `Unsupported` if no demuxer/decoder exists. Used to decide on fallback.
-pub fn probe_params(data: &[u8], ext: Option<&str>) -> SourceResult<(u32, usize)> {
+pub fn probe_params(data: &Bytes, ext: Option<&str>) -> SourceResult<(u32, usize)> {
     let (rate, ch) = with_open(data, ext, |format| {
         let track = format
             .default_track(TrackType::Audio)
@@ -173,9 +173,11 @@ async fn transcode(
 /// needs no ext-header arithmetic. The size is a 28-bit synchsafe integer
 /// for v2.2 and v2.4, plain big-endian for v2.3. (The 3-byte size v2.2 is
 /// famous for applies to its *frames*, not the tag header.)
-fn strip_id3(data: &[u8]) -> &[u8] {
+///
+/// The result is a refcounted `Bytes` view (`slice`), never a copy (#30).
+fn strip_id3(data: &Bytes) -> Bytes {
     if data.len() < 10 || &data[..3] != b"ID3" {
-        return data;
+        return data.clone();
     }
     let major = data[3];
     let size = if major == 3 {
@@ -187,11 +189,11 @@ fn strip_id3(data: &[u8]) -> &[u8] {
     let skip = 10 + size;
     if skip <= data.len() {
         tracing::debug!("strip_id3: skipping {skip} bytes (v2.{major})");
-        &data[skip..]
+        data.slice(skip..)
     } else {
         // Declared size runs past the end: malformed; leave as-is and let
         // the probe/decode path report it.
-        data
+        data.clone()
     }
 }
 
@@ -205,12 +207,16 @@ fn synchsafe(b: &[u8]) -> usize {
 
 /// Open `data`, run `f` with the format reader, return its result.
 fn with_open<T>(
-    data: &[u8],
+    data: &Bytes,
     ext: Option<&str>,
     f: impl FnOnce(&mut Box<dyn symphonia::core::formats::FormatReader>) -> SourceResult<T>,
 ) -> SourceResult<T> {
-    let data = strip_id3(data);
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(data.to_vec())), Default::default());
+    // Zero-copy (#30): the tag strip is a refcounted `Bytes` view and the
+    // Cursor wraps it — `MediaSourceStream` demands 'static, which a bare
+    // slice cannot offer, but the old `to_vec()` copied every file (twice
+    // per track: probe + decode).
+    let audio = strip_id3(data);
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(audio)), Default::default());
     let mut hint = Hint::new();
     if let Some(e) = ext {
         hint.with_extension(e);
@@ -278,7 +284,7 @@ pub fn decode_to_emit(
             decoder.reset();
         }
 
-        let mut res = To48Stereo::new(rate, ch);
+        let mut res = To48Stereo::new(rate, ch)?;
         loop {
             if stop.load(Ordering::Relaxed) {
                 stats.aborted = true;
@@ -317,7 +323,7 @@ pub fn decode_to_emit(
                     }
                     let nch = decoded.spec().channels().count().max(1);
                     if nch != res.wants_channels() {
-                        res = To48Stereo::new(rate, nch);
+                        res = To48Stereo::new(rate, nch)?;
                     }
                     tmp.clear();
                     decoded.copy_to_vec_interleaved(&mut tmp);
@@ -374,7 +380,7 @@ mod tests {
 
     #[test]
     fn garbage_is_unsupported_not_panic() {
-        let r = probe_params(&[0u8; 512], None);
+        let r = probe_params(&Bytes::from_static(&[0u8; 512]), None);
         assert!(matches!(r, Err(SourceError::Unsupported(_))));
     }
 
@@ -386,7 +392,7 @@ mod tests {
         d.extend_from_slice(&[0, 0, 0, 20]);
         d.extend_from_slice(&[0; 20]); // tag content
         d.extend_from_slice(&[0xAA; 20]); // audio
-        assert_eq!(strip_id3(&d), &[0xAA; 20][..]);
+        assert_eq!(&strip_id3(&Bytes::from(d))[..], &[0xAA; 20][..]);
 
         // v2.3 + extended header: the tag size covers the ext header too,
         // so a single size field locates the audio — no ext arithmetic.
@@ -395,7 +401,7 @@ mod tests {
         d.extend_from_slice(&[0, 0, 0, 6]); // ext size field = 6
         d.extend_from_slice(&[0; 6]); // ext remainder → 4+6 = 10 bytes
         d.extend_from_slice(&[0xBB; 5]); // audio after the tag
-        assert_eq!(strip_id3(&d), &[0xBB; 5][..]);
+        assert_eq!(&strip_id3(&Bytes::from(d))[..], &[0xBB; 5][..]);
 
         // v2.4 synchsafe tag size: 128 = $00 00 01 00 (plain BE would
         // read 1 and stop inside the tag).
@@ -403,7 +409,7 @@ mod tests {
         d.extend_from_slice(&[0, 0, 1, 0]);
         d.extend_from_slice(&[0; 128]); // tag content
         d.extend_from_slice(&[0xCC; 9]); // audio
-        assert_eq!(strip_id3(&d), &[0xCC; 9][..]);
+        assert_eq!(&strip_id3(&Bytes::from(d))[..], &[0xCC; 9][..]);
 
         // v2.2: same 10-byte header, synchsafe size (spec §3.1).
         // 130 = $00 00 01 02 (plain BE would read 258).
@@ -411,21 +417,25 @@ mod tests {
         d.extend_from_slice(&[0, 0, 1, 2]);
         d.extend_from_slice(&[0; 130]); // tag content
         d.extend_from_slice(&[0xDD; 9]); // audio
-        assert_eq!(strip_id3(&d), &[0xDD; 9][..]);
+        assert_eq!(&strip_id3(&Bytes::from(d))[..], &[0xDD; 9][..]);
 
         // Not a tag: untouched. Tag-only file: stripped to empty (the
         // probe then fails → transcode fallback beats silent decode).
-        assert_eq!(strip_id3(b"not a tag"), b"not a tag");
+        assert_eq!(
+            &strip_id3(&Bytes::from_static(b"not a tag"))[..],
+            b"not a tag"
+        );
         let mut d = b"ID3\x03\x00\x00".to_vec();
         d.extend_from_slice(&[0, 0, 0, 3]);
         d.extend_from_slice(&[0, 0, 0]);
-        assert!(strip_id3(&d).is_empty());
+        assert!(strip_id3(&Bytes::from(d)).is_empty());
 
         // Declared size past the end: malformed, left as-is.
         let mut d = b"ID3\x03\x00\x00".to_vec();
         d.extend_from_slice(&[0, 0xFF, 0xFF, 0xFF]);
         d.extend_from_slice(&[0xEE; 4]);
-        assert_eq!(strip_id3(&d), &d[..]);
+        let db = Bytes::from(d);
+        assert_eq!(strip_id3(&db), db);
     }
 
     #[test]

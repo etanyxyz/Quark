@@ -6,7 +6,10 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures::stream::{self, StreamExt};
+use futures::{
+    stream::{self, StreamExt},
+    try_join,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -441,53 +444,42 @@ pub(crate) async fn library_search(
 
 /// Artist page: metadata + albums + top tracks.
 pub(crate) async fn library_artist(State(st): State<WebState>, Path(id): Path<String>) -> Response {
-    let artist = st.jf.artist(&id).await;
-    let albums = st.jf.artist_albums(&id).await;
-    let tracks = st.jf.artist_tracks(&id, 20).await;
-    match (artist, albums, tracks) {
-        (Ok(a), Ok(albums), Ok(tracks)) => Json(json!({
-            "artist": { "id": a.id, "name": a.name, "cover": a.cover_item_id },
-            "albums": albums.iter().map(album_val).collect::<Vec<_>>(),
-            "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        (a, b, c) => {
-            let e = a
-                .err()
-                .or(b.err())
-                .or(c.err())
-                .unwrap_or_else(|| anyhow::anyhow!("artist load"));
-            internal(e)
-        }
-    }
+    // Metadata, albums and top tracks are independent: fetch in parallel
+    // (~3× latency win); first error wins, same as the old sequential match
+    // (#31).
+    let (a, albums, tracks) = match try_join!(
+        st.jf.artist(&id),
+        st.jf.artist_albums(&id),
+        st.jf.artist_tracks(&id, 20)
+    ) {
+        Ok(t) => t,
+        Err(e) => return internal(e),
+    };
+    Json(json!({
+        "artist": { "id": a.id, "name": a.name, "cover": a.cover_item_id },
+        "albums": albums.iter().map(album_val).collect::<Vec<_>>(),
+        "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// Album page: metadata (year/count/cover) + tracks.
 pub(crate) async fn library_album(State(st): State<WebState>, Path(id): Path<String>) -> Response {
-    let album = st.jf.album(&id).await;
-    let tracks = st.jf.album_tracks(&id).await;
-    match (album, tracks) {
-        (Ok(a), Ok(tracks)) => {
-            let total: f64 = tracks.iter().map(|t| t.duration.as_secs_f64()).sum();
-            Json(json!({
-                "album": {
-                    "id": a.id, "title": a.title, "artists": a.artists,
-                    "cover": a.cover_item_id, "year": a.year,
-                    "count": a.track_count.unwrap_or(tracks.len() as u64),
-                    "duration": total,
-                },
-                "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
-            }))
-            .into_response()
-        }
-        (a, t) => {
-            let e = a
-                .err()
-                .or(t.err())
-                .unwrap_or_else(|| anyhow::anyhow!("album load"));
-            internal(e)
-        }
-    }
+    let (a, tracks) = match try_join!(st.jf.album(&id), st.jf.album_tracks(&id)) {
+        Ok(t) => t,
+        Err(e) => return internal(e),
+    };
+    let total: f64 = tracks.iter().map(|t| t.duration.as_secs_f64()).sum();
+    Json(json!({
+        "album": {
+            "id": a.id, "title": a.title, "artists": a.artists,
+            "cover": a.cover_item_id, "year": a.year,
+            "count": a.track_count.unwrap_or(tracks.len() as u64),
+            "duration": total,
+        },
+        "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// Grouped search across artists, albums and tracks.
@@ -499,27 +491,23 @@ pub(crate) async fn library_search_all(
     if term.is_empty() {
         return Json(json!({ "artists": [], "albums": [], "tracks": [] })).into_response();
     }
-    let artists = st.jf.artists(0, 12, Some(term)).await;
-    let albums = st.jf.albums(0, 24, Some(term)).await;
-    let tracks = st.jf.search(term, 0, 50).await;
-    match (artists, albums, tracks) {
-        (Ok(artists), Ok(albums), Ok(tracks)) => Json(json!({
-            "artists": artists.iter().map(|a| json!({
-                "id": a.id, "name": a.name, "cover": a.cover_item_id
-            })).collect::<Vec<_>>(),
-            "albums": albums.iter().map(album_val).collect::<Vec<_>>(),
-            "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        (a, b, c) => {
-            let e = a
-                .err()
-                .or(b.err())
-                .or(c.err())
-                .unwrap_or_else(|| anyhow::anyhow!("search"));
-            internal(e)
-        }
-    }
+    // Independent queries: parallel, first error wins (#31).
+    let (artists, albums, tracks) = match try_join!(
+        st.jf.artists(0, 12, Some(term)),
+        st.jf.albums(0, 24, Some(term)),
+        st.jf.search(term, 0, 50)
+    ) {
+        Ok(t) => t,
+        Err(e) => return internal(e),
+    };
+    Json(json!({
+        "artists": artists.iter().map(|a| json!({
+            "id": a.id, "name": a.name, "cover": a.cover_item_id
+        })).collect::<Vec<_>>(),
+        "albums": albums.iter().map(album_val).collect::<Vec<_>>(),
+        "tracks": tracks.iter().map(track_val).collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 pub(crate) async fn library_tracks(
@@ -677,7 +665,8 @@ pub(crate) async fn cover(State(st): State<WebState>, Path(id): Path<String>) ->
                     (header::CONTENT_TYPE, ctype),
                     (header::CACHE_CONTROL, "public, max-age=86400"),
                 ],
-                bytes.to_vec(),
+                // Bytes is IntoResponse directly — no copy of the image (#30).
+                bytes,
             )
                 .into_response()
         }

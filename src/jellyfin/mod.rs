@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -713,14 +713,16 @@ impl Jellyfin {
 
 /// Read a response body into memory, refusing anything over `cap` bytes.
 async fn read_capped(mut resp: Response, cap: u64) -> Result<Bytes> {
-    let mut buf: Vec<u8> = Vec::new();
+    // BytesMut accumulates without the extra Vec→Bytes hand-off; freeze()
+    // reuses the buffer in the common case (#30).
+    let mut buf = BytesMut::new();
     while let Some(chunk) = resp.chunk().await.context("streaming body")? {
         if buf.len() as u64 + chunk.len() as u64 > cap {
             bail!("download exceeds size cap of {cap} bytes");
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(buf))
+    Ok(buf.freeze())
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -757,8 +759,17 @@ fn device_id(data_dir: &std::path::Path) -> Result<String> {
         raw[..8].copy_from_slice(&seed.to_le_bytes());
     }
     let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    let _ = std::fs::create_dir_all(data_dir);
-    let _ = std::fs::write(&path, &id);
+    // Surface persistence failures: an unwritable data dir would silently
+    // mint a new device id on every start (Jellyfin session clutter) (#38).
+    if let Err(e) = std::fs::create_dir_all(data_dir) {
+        tracing::warn!("device-id: cannot create {data_dir:?}: {e}");
+    }
+    if let Err(e) = std::fs::write(&path, &id) {
+        tracing::warn!(
+            "device-id: cannot write {path:?}: {e} — Jellyfin will see a new \
+             device every start until this is fixed"
+        );
+    }
     Ok(id)
 }
 

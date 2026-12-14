@@ -179,19 +179,27 @@ impl AudioBackend {
     }
 
     pub fn play(&self, job: PlayJob) {
-        let _ = self.tx.send(Msg::Replace(job));
+        self.send(Msg::Replace(job));
     }
 
     pub fn chain(&self, job: PlayJob) {
-        let _ = self.tx.send(Msg::Chain(job));
+        self.send(Msg::Chain(job));
     }
 
     pub fn drop_job(&self, entry_id: EntryId) {
-        let _ = self.tx.send(Msg::Drop(entry_id));
+        self.send(Msg::Drop(entry_id));
     }
 
     pub fn flush(&self) {
-        let _ = self.tx.send(Msg::Flush);
+        self.send(Msg::Flush);
+    }
+
+    /// Send a control message; a dead manager thread would otherwise swallow
+    /// commands silently (#38).
+    fn send(&self, msg: Msg) {
+        if let Err(e) = self.tx.send(msg) {
+            tracing::error!("backend: audio manager gone, command dropped: {e}");
+        }
     }
 
     /// Which entry is audible, where in it, and whether playback ran dry.

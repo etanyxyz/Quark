@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -212,20 +213,29 @@ pub async fn load(jf: &Jellyfin, path: &Path) -> Result<Option<SavedState>> {
     }
     let current_id = st.queue.get(st.current).map(|t| t.id.clone());
 
-    let mut kept = Vec::with_capacity(st.queue.len());
+    // Validate against Jellyfin with bounded parallelism, preserving the
+    // saved order: 200 sequential round-trips used to gate the cold start
+    // (#31). buffer_unordered yields results in input order, so the
+    // current-index remap below stays correct.
+    let futs = std::mem::take(&mut st.queue).into_iter().map(|t| {
+        let id = t.id.clone();
+        let title = t.title.clone();
+        async move {
+            let res = jf.track(&id).await;
+            (id, title, res)
+        }
+    });
+    let resolved: Vec<_> = stream::iter(futs).buffer_unordered(8).collect().await;
+    let mut kept = Vec::with_capacity(resolved.len());
     let mut missing = 0usize;
-    for t in std::mem::take(&mut st.queue) {
-        match jf.track(&t.id).await {
+    for (id, title, res) in resolved {
+        match res {
             Ok(fresh) => {
                 // Trust Jellyfin's current metadata (titles/artists change).
                 kept.push(SavedTrack::from(&fresh));
             }
             Err(_) => {
-                tracing::warn!(
-                    "persist: dropping track {} {:?} (gone from Jellyfin)",
-                    t.id,
-                    t.title
-                );
+                tracing::warn!("persist: dropping track {id} {title:?} (gone from Jellyfin)");
                 missing += 1;
             }
         }
