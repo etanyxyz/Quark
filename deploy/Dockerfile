@@ -17,7 +17,13 @@ RUN mkdir src \
  && cargo build --release --bin quark \
  && rm -rf src
 COPY src src
-RUN cargo build --release --bin quark \
+# BuildKit preserves context mtimes (and rsync does too), so the synced
+# sources can look *older* than the stub build's cargo fingerprints —
+# cargo would then skip the real rebuild and the image would ship the
+# stub binary. Touch every source to dirty the package; dependencies stay
+# cached (#23).
+RUN find src -name '*.rs' -exec touch {} + \
+ && cargo build --release --bin quark \
  && cp target/release/quark /usr/local/bin/quark
 
 FROM debian:stable-slim
