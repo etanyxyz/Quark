@@ -63,6 +63,16 @@ impl QueuedJob {
 
 #[derive(Default)]
 struct Shared {
+    /// Job deque: ordered "what to send next". The actor's `chained` set is
+    /// its mirror — the invariants are documented at
+    /// [`crate::player::Actor::chained`] (#43):
+    /// - `Msg::Chain` appends; `Msg::Replace` clears *everything* (that
+    ///   total wipe is exactly why the actor clears its set in
+    ///   `replace_with` — BUG-02); `Msg::Drop` removes one id; `Msg::Flush`
+    ///   clears.
+    /// - Jobs are retired (front popped / `aborted`) by the pacer as audio
+    ///   becomes audible or a Replace supersedes them; the actor removes
+    ///   the matching id from its set at the same transitions.
     jobs: VecDeque<QueuedJob>,
     paused: bool,
     /// Decode failures waiting for the player actor to surface them (#6):

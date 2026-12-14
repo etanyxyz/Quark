@@ -60,6 +60,15 @@ pub struct ChatWiring {
     pub replies: mpsc::UnboundedReceiver<ChatReply>,
 }
 
+/// Build the supervisor-side chat plumbing from the assembly's channels.
+/// Re-exported at [`crate::ts::conn_chat_wiring`] so callers keep the old path.
+pub fn conn_chat_wiring(
+    events: mpsc::UnboundedSender<ChatEvent>,
+    replies: mpsc::UnboundedReceiver<ChatReply>,
+) -> ChatWiring {
+    ChatWiring { events, replies }
+}
+
 /// Handle to steer the supervisor from outside.
 #[derive(Clone)]
 pub struct SupervisorHandle {
@@ -365,6 +374,9 @@ enum SessionEnd {
     /// Was up, then the link died.
     Lost,
     /// The player is gone (all handles dropped): stop the supervisor.
+    /// Kept even though no production assembly drops every `PlayerHandle`:
+    /// if the pacer's sender ever drops, this is the clean-exit path
+    /// (documented instead of deleted — see #42).
     Gone,
 }
 

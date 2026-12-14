@@ -26,11 +26,25 @@ pub(crate) fn login_failed() -> Response {
 }
 
 pub(crate) fn login_failed_msg(msg: &str) -> Response {
+    // Escape: today's callers pass constants, but interpolating a caller
+    // string into HTML is a latent XSS footgun (#35).
     let body = LOGIN.replace(
         "</form>",
-        &format!("<p class=\"err\" role=\"alert\">{msg}</p></form>"),
+        &format!(
+            "<p class=\"err\" role=\"alert\">{}</p></form>",
+            html_escape(msg)
+        ),
     );
     (StatusCode::UNAUTHORIZED, Html(body)).into_response()
+}
+
+/// Minimal HTML text escaping (attribute- and text-context safe).
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 pub(crate) async fn asset(Path(file): Path<String>) -> Response {
@@ -42,4 +56,31 @@ pub(crate) async fn asset(Path(file): Path<String>) -> Response {
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     ([(CONTENT_TYPE, ctype)], data).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_escape_covers_injection_chars() {
+        assert_eq!(
+            html_escape("<a href=\"x\"&y'>"),
+            "&lt;a href=&quot;x&quot;&amp;y&#39;&gt;"
+        );
+        assert_eq!(html_escape("plain text"), "plain text");
+    }
+
+    #[tokio::test]
+    async fn login_error_message_is_escaped() {
+        // The msg lands inside a <p> in the login page: markup must not
+        // survive (#35).
+        let resp = login_failed_msg("<script>alert(1)</script>");
+        let (parts, body) = resp.into_parts();
+        assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.contains("&lt;script&gt;"), "markup must be escaped: {s}");
+        assert!(!s.contains("<script>"), "raw script must not survive");
+    }
 }

@@ -61,6 +61,9 @@ pub struct NowPlaying {
     last_cover: Option<String>,
     last_update: Option<Instant>,
     last_conn: ConnStatus,
+    /// An update leg failed: the next publish retries even though nothing
+    /// changed (#41). Retries stay rate-limited, so flood protection holds.
+    retry_pending: bool,
 }
 
 impl NowPlaying {
@@ -81,6 +84,7 @@ impl NowPlaying {
             last_cover: None,
             last_update: None,
             last_conn: ConnStatus::Disconnected,
+            retry_pending: false,
         }
     }
 
@@ -103,33 +107,40 @@ impl NowPlaying {
             .and_then(|e| e.track.cover_item_id.clone());
         let track_changed = track_key != self.last_track;
         let cover_changed = cover.is_some() && cover != self.last_cover;
-        if !track_changed && !cover_changed {
+        if !track_changed && !cover_changed && !self.retry_pending {
             return;
         }
         if let Some(t) = self.last_update
             && t.elapsed() < RATE_LIMIT
         {
+            // Rate-limited: a failed attempt keeps `retry_pending` set, so
+            // the retry fires as soon as the window opens (#41).
             return;
         }
         tracing::debug!(
-            "nowplaying: publishing (track={track_key:?} cover={cover:?} changed={track_changed}/{cover_changed})"
+            "nowplaying: publishing (track={track_key:?} cover={cover:?} changed={track_changed}/{cover_changed} retry={})",
+            self.retry_pending
         );
         self.last_update = Some(Instant::now());
         self.last_track = track_key;
+        self.retry_pending = false;
 
         // Baseline: description through WebQuery.
         if let Some(wq) = &self.wq {
             let text = description_for(s, self.web_url.as_deref());
             match wq.client_by_nick(&self.nick).await {
-                Ok(Some(clid)) => {
-                    if let Err(e) = wq.set_description(clid, &text).await {
+                Ok(Some(clid)) => match wq.set_description(clid, &text).await {
+                    Ok(()) => tracing::info!("nowplaying: description -> {text:?}"),
+                    Err(e) => {
                         tracing::warn!("nowplaying: description update failed: {e:#}");
-                    } else {
-                        tracing::info!("nowplaying: description -> {text:?}");
+                        self.retry_pending = true;
                     }
-                }
+                },
                 Ok(None) => tracing::debug!("nowplaying: bot row not found for description"),
-                Err(e) => tracing::warn!("nowplaying: client lookup failed: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("nowplaying: client lookup failed: {e:#}");
+                    self.retry_pending = true;
+                }
             }
         }
 
@@ -153,12 +164,16 @@ impl NowPlaying {
                         .is_err()
                     {
                         tracing::warn!("nowplaying: avatar channel closed");
+                        self.retry_pending = true;
                     } else {
                         self.last_cover = Some(item);
                     }
                 }
                 Ok(None) => tracing::debug!("nowplaying: no cover for {item}"),
-                Err(e) => tracing::warn!("nowplaying: cover fetch failed: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("nowplaying: cover fetch failed: {e:#}");
+                    self.retry_pending = true;
+                }
             }
         }
     }

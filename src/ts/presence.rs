@@ -88,12 +88,6 @@ impl PresenceMachine {
     pub fn up(&self) -> bool {
         self.up
     }
-
-    /// Force the idle state (used when the supervisor is stopped).
-    pub fn force_down(&mut self) {
-        self.up = false;
-        self.empty_since = None;
-    }
 }
 
 /// TS6 WebQuery client (`x-api-key` header, JSON answers).
@@ -115,8 +109,6 @@ pub struct WebQuery {
 /// Which channels' occupancy matters for presence.
 #[derive(Clone, Debug)]
 pub enum ChannelSel {
-    /// Whole v-server (only sensible on single-channel test servers).
-    Any,
     /// Channel by name, resolved once via `channellist` (re-resolved if it
     /// disappears).
     Name(String),
@@ -238,20 +230,9 @@ impl WebQuery {
             .with_context(|| format!("channel {name:?} not found"))
     }
 
-    /// Count humans: `client_type == 0` rows, excluding `exclude_dbids`
-    /// (the bot's own database id when connected).
-    pub async fn human_count(&self, exclude_dbids: &[u64]) -> Result<u64> {
-        Ok(self
-            .command("clientlist")
-            .await?
-            .iter()
-            .filter(|c| self.row_is_human(c, exclude_dbids, None))
-            .count() as u64)
-    }
-
-    /// Count humans who can actually *hear*: human rows (see [`human_count`],
-    /// plus an optional channel restriction) whose `clientinfo` says the mic
-    /// is not muted. A mic-muted listener cannot hear anything, so "everyone
+    /// Count humans who can actually *hear*: human rows (see below), plus
+    /// an optional channel restriction, whose `clientinfo` says the mic is
+    /// not muted. A mic-muted listener cannot hear anything, so "everyone
     /// muted" means the channel is effectively silent (PLAN: stop streaming
     /// to an empty/silent channel).
     ///
@@ -340,7 +321,6 @@ pub fn spawn_presence(
         let mut tick = tokio::time::interval(poll);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut cid_cache: Option<u64> = match &channel {
-            ChannelSel::Any => None,
             ChannelSel::Cid(c) => Some(*c),
             ChannelSel::Name(_) => None,
         };
@@ -355,10 +335,7 @@ pub fn spawn_presence(
                     Err(e) => tracing::warn!("presence: {e:#}"),
                 }
             }
-            let cid = match &channel {
-                ChannelSel::Any => None,
-                _ => cid_cache,
-            };
+            let cid = cid_cache;
             // Copy out of the watch before awaiting (the guard is !Send).
             let excl: Vec<u64> = exclude.borrow().map(|d| vec![d]).unwrap_or_default();
             match wq.audible_human_count(&excl, cid).await {

@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -56,7 +56,8 @@ pub struct WebState {
     pub version: &'static str,
 }
 
-pub fn now_epoch() -> u64 {
+/// Module-private: only the cookie code uses it (#42).
+fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -138,29 +139,48 @@ fn cookie_of(headers: &HeaderMap, name: &str) -> Option<String> {
 
 async fn auth(State(st): State<WebState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
-    if path == "/login"
+    let bypass = path == "/login"
         || path.starts_with("/assets/")
         || path == "/favicon.ico"
-        || path == "/healthz"
-    {
-        return next.run(req).await;
-    }
-    let ok = {
+        || path == "/healthz";
+    let res = if bypass {
+        next.run(req).await
+    } else {
         let key = session_key(&st.secret, st.password.as_bytes());
-        cookie_of(req.headers(), "quarksession").is_some_and(|c| valid_cookie(&key, &c))
+        if cookie_of(req.headers(), "quarksession").is_some_and(|c| valid_cookie(&key, &c)) {
+            next.run(req).await
+        } else if path.starts_with("/api/") || path == "/events" {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            )
+                .into_response()
+        } else {
+            Redirect::to("/login").into_response()
+        }
     };
-    if ok {
-        return next.run(req).await;
-    }
-    if path.starts_with("/api/") || path == "/events" {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "unauthorized" })),
-        )
-            .into_response();
-    }
-    Redirect::to("/login").into_response()
+    // Baseline headers on *every* response, auth failures included (#35).
+    // The UI uses only external assets and CSSOM (no inline script/style),
+    // so the strict CSP costs nothing.
+    let mut res = res;
+    let h = res.headers_mut();
+    h.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res
 }
+
+/// Strict CSP (#35): everything is same-origin; `data:` for images covers
+/// future inline art without opening scripts.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+     img-src 'self' data:; connect-src 'self'; manifest-src 'self'; \
+     frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 /// Serve the app: bind `cfg.web_bind` and run forever on a spawned task.
 // Eight parameters is the honest shape of a wiring function — each one is a

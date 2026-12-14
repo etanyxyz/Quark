@@ -187,7 +187,10 @@ pub fn queue_line(s: &Snapshot, max: usize) -> String {
             fmt_dur(e.track.duration.as_secs_f64())
         ));
     }
-    let total = s.queue.len() - usize::from(cur.is_some());
+    // Count entries whose id differs from the current one: subtracting
+    // `cur.is_some()` was an off-by-one when the current entry isn't in
+    // the queue at all (pending switch) (#41).
+    let total = s.queue.iter().filter(|e| Some(e.id) != cur).count();
     if parts.is_empty() {
         format!("Nothing queued after the current track ({total} total).")
     } else {
@@ -580,6 +583,26 @@ mod tests {
         assert!(np.contains("ts up"));
         let q = queue_line(&s, 5);
         assert!(q.contains("1) Second — Band (4:23)"), "q: {q}");
+
+        // Pending switch: the current entry isn't in the queue — the total
+        // must count actual entries, not `len - is_some()` (#41). With
+        // max=1 the [+N more] tail exposes the old off-by-one (0 vs 1).
+        s.current = Some(QueueEntry {
+            id: 99,
+            track: track(99, "Pending"),
+        });
+        s.queue = vec![
+            QueueEntry {
+                id: 2,
+                track: track(2, "Second"),
+            },
+            QueueEntry {
+                id: 3,
+                track: track(3, "Third"),
+            },
+        ];
+        let q = queue_line(&s, 1);
+        assert!(q.contains("1) Second") && q.contains("[+1 more]"), "pending-switch total: {q}");
 
         s.current = None;
         s.queue.clear();

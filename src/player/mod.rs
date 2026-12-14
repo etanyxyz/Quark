@@ -298,6 +298,18 @@ struct Actor {
     prefetched: HashMap<EntryId, Arc<EncodedFile>>,
     fetching: HashSet<EntryId>,
     /// Sent to the backend but not yet audible.
+    ///
+    /// **Chained invariant (#43):** every id in `chained` has a matching
+    /// job in the backend's deque, and the backend's queued-but-inaudible
+    /// jobs are exactly this set — the two representations must never
+    /// diverge, or the run-out guard (`chained.is_empty()`, L788-ish)
+    /// stalls playback (that asymmetry is what BUG-02 exploited).
+    /// Maintained solely by the actor:
+    /// - `Chain` inserts on send; the retire path removes when the job
+    ///   becomes audible or is dropped.
+    /// - `Replace` (`replace_with`) clears the set *before* the new job is
+    ///   visible, because the backend's Replace aborts every queued job.
+    /// - `Stop`/`Drop` clear/remove their ids in lockstep with the flush.
     chained: HashSet<EntryId>,
     /// File behind the audible track (seek/restart without refetch).
     current_file: Option<(EntryId, Arc<EncodedFile>)>,
@@ -483,8 +495,15 @@ impl Actor {
                         .map_or(0.0, |e| e.track.duration.as_secs_f64());
                     let clamped = secs.clamp(0.0, dur);
                     self.replace_with(cur, &file, clamped);
-                    self.state = PlayState::Playing;
-                    self.backend.set_paused(false);
+                    // Seek while paused keeps the pause: most players just
+                    // move the position (#41). progress() re-anchors via
+                    // start_secs and the parked pacer holds the new
+                    // position's samples.
+                    if self.state == PlayState::Playing {
+                        self.backend.set_paused(false);
+                    } else if self.state == PlayState::Paused {
+                        self.backend.set_paused(true);
+                    }
                 }
             }
             Command::Volume { percent } => self.backend.set_volume(percent.min(100)),
@@ -782,7 +801,12 @@ impl Actor {
             && self.queue.current().is_none_or(|e| e.id != audible)
             && self.queue.jump_to_id(audible)
         {
-            self.chained.remove(&audible);
+            // Invariant #43: it was in the set (checked above), so the
+            // removal must succeed. NB: the mutation must live *outside*
+            // the debug_assert — release builds elide the whole expression
+            // (this exact mistake stalled the gapless test).
+            let removed = self.chained.remove(&audible);
+            debug_assert!(removed, "retired id not chained");
         }
 
         // Phase 10: bound the source-byte cache. Whole files are buffered
@@ -810,7 +834,11 @@ impl Actor {
                     start_secs: 0.0,
                     duration_secs: self.entry_duration(next_id),
                 });
-                self.chained.insert(next_id);
+                // Invariant #43: an id is never re-chained while still
+                // chained (the guard above) — insert must be a true insert.
+                // NB: outside the debug_assert (release elides its expr).
+                let inserted = self.chained.insert(next_id);
+                debug_assert!(inserted, "id re-chained while chained");
             }
         }
 
@@ -1172,6 +1200,42 @@ mod tests {
         c.h.send(Command::Stop).unwrap();
         let s4 = wait_for(&c.h, 500, |s| s.state == PlayState::Stopped).await;
         assert_eq!(s4.queue.len(), 1);
+        c.t.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn seek_while_paused_keeps_pause() {
+        // #41: seeking while paused must move the position without
+        // resuming playback.
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 2.0)],
+            start: 0,
+        })
+        .unwrap();
+        wait_for(&c.h, 1000, |s| s.state == PlayState::Playing).await;
+        c.h.send(Command::Pause).unwrap();
+        wait_for(&c.h, 300, |s| s.state == PlayState::Paused).await;
+        c.h.send(Command::Seek { secs: 0.5 }).unwrap();
+        // Give the Replace + re-anchor a beat to land, then confirm the
+        // pause held and the position jumped to the seek target.
+        let s = wait_for(&c.h, 500, |s| {
+            s.position >= Duration::from_millis(450) && s.position < Duration::from_millis(900)
+        })
+        .await;
+        assert_eq!(s.state, PlayState::Paused, "seek must not resume playback");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let s2 = c.h.snapshot();
+        assert!(
+            (s2.position - s.position) < Duration::from_millis(120),
+            "position moved while paused after seek: {:?} -> {:?}",
+            s.position,
+            s2.position
+        );
+        c.h.send(Command::Resume).unwrap();
+        let s3 = wait_for(&c.h, 1000, |s| s.state == PlayState::Playing).await;
+        assert!(s3.position >= Duration::from_millis(500));
+        c.h.send(Command::Stop).unwrap();
         c.t.shutdown();
     }
 

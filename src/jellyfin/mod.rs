@@ -528,31 +528,45 @@ impl Jellyfin {
         Ok(id)
     }
 
+    /// Items per `/Playlists/{id}/Items` request. Jellyfin takes the ids as
+    /// a query string: 1000 at once is ~37 KB of URL, brushing server/proxy
+    /// length limits (#39).
+    const PLAYLIST_CHUNK: usize = 200;
+
     pub async fn playlist_add(&self, playlist_id: &str, ids: &[String]) -> Result<()> {
         let uid = self.user_id().await.context("jellyfin not authenticated")?;
-        let q = vec![("userId", uid), ("ids", ids.join(","))];
-        self.write(
-            reqwest::Method::POST,
-            &format!("/Playlists/{playlist_id}/Items"),
-            &q,
-            None,
-        )
-        .await?;
+        let chunks: Vec<&[String]> = ids.chunks(Self::PLAYLIST_CHUNK).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let q = vec![("userId", uid.clone()), ("ids", chunk.join(","))];
+            self.write(
+                reqwest::Method::POST,
+                &format!("/Playlists/{playlist_id}/Items"),
+                &q,
+                None,
+            )
+            .await
+            .with_context(|| format!("playlist_add chunk {}/{}", i + 1, chunks.len()))?;
+        }
         self.invalidate_playlists().await;
         Ok(())
     }
 
     /// Remove entries. `entry_ids` are `PlaylistItemId`s from playlist_entries
-    /// (Jellyfin 10.9+ removes by entry id, not media item id).
+    /// (Jellyfin 10.9+ removes by entry id, not media item id). Chunked like
+    /// [`playlist_add`](Self::playlist_add) (#39).
     pub async fn playlist_remove(&self, playlist_id: &str, entry_ids: &[String]) -> Result<()> {
-        let q = vec![("entryIds", entry_ids.join(","))];
-        self.write(
-            reqwest::Method::DELETE,
-            &format!("/Playlists/{playlist_id}/Items"),
-            &q,
-            None,
-        )
-        .await?;
+        let chunks: Vec<&[String]> = entry_ids.chunks(Self::PLAYLIST_CHUNK).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let q = vec![("entryIds", chunk.join(","))];
+            self.write(
+                reqwest::Method::DELETE,
+                &format!("/Playlists/{playlist_id}/Items"),
+                &q,
+                None,
+            )
+            .await
+            .with_context(|| format!("playlist_remove chunk {}/{}", i + 1, chunks.len()))?;
+        }
         self.invalidate_playlists().await;
         Ok(())
     }
