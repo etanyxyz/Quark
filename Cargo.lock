@@ -381,16 +381,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
-name = "cookie"
-version = "0.18.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
-dependencies = [
- "time",
- "version_check",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1691,7 +1681,6 @@ dependencies = [
  "audiopus",
  "axum",
  "bytes",
- "cookie",
  "dotenvy",
  "futures",
  "hex",
@@ -1707,7 +1696,6 @@ dependencies = [
  "symphonia",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tracing",
  "tracing-subscriber",
  "ts-bookkeeping",
