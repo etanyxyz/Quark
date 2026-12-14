@@ -110,7 +110,8 @@ fn cookie_of(headers: &HeaderMap, name: &str) -> Option<String> {
 
 async fn auth(State(st): State<WebState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
-    if path == "/login" || path.starts_with("/assets/") || path == "/favicon.ico" {
+    if path == "/login" || path.starts_with("/assets/") || path == "/favicon.ico" || path == "/healthz"
+    {
         return next.run(req).await;
     }
     let ok = cookie_of(req.headers(), "quarksession")
@@ -161,6 +162,8 @@ pub async fn spawn(
         .route("/logout", post(logout))
         .route("/assets/{file}", get(pages::asset))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
+        // Unauthenticated liveness for container HEALTHCHECKs (#23).
+        .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/events", get(events))
         .route("/api/status", get(api::status))
         .route("/api/queue", get(api::queue).post(api::queue_add))

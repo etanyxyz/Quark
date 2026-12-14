@@ -157,6 +157,39 @@ fn humans_in_channel(con: &Connection) -> u64 {
         .count() as u64
 }
 
+/// What ended a connection attempt — the input to the backoff ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkEnd {
+    /// Presence said "no humans": idle, no retry pressure.
+    WantedDown,
+    /// The link *was* up but dropped — see [`advance_backoff`].
+    Lost,
+    /// The connect attempt itself failed: escalate.
+    Failed,
+    /// Server flood protection answered: slow down to the ban floor.
+    Banned,
+}
+
+/// Pure backoff ladder (#27: extracted from `run` so the reset semantics of
+/// #3 are unit-testable). Returns `(sleep before the next attempt, backoff
+/// state after it)`.
+///
+/// `Lost` resets to the minimum: the server was alive moments ago, so retry
+/// promptly — resetting here also un-ratchets the ladder after every
+/// successful run; without it, connected mode walked up to the 60 s cap on
+/// transient blips and never came back down (#3).
+fn advance_backoff(cur: Duration, end: LinkEnd) -> (Duration, Duration) {
+    match end {
+        LinkEnd::WantedDown => (Duration::ZERO, BACKOFF_MIN),
+        LinkEnd::Lost => (BACKOFF_MIN, BACKOFF_MIN),
+        LinkEnd::Failed => (cur, (cur * 2).min(BACKOFF_MAX)),
+        LinkEnd::Banned => {
+            let slept = cur.max(BACKOFF_BAN);
+            (slept, (slept * 2).min(BACKOFF_MAX))
+        }
+    }
+}
+
 async fn run(
     opts: SupervisorOpts,
     ctl: SupervisorHandle,
@@ -189,40 +222,41 @@ async fn run(
         }
         let _ = player.send(Command::SetConnection(ConnStatus::Connecting));
         match session(&opts, &ctl, &player, &backend, audio_rx, &own_dbid_tx, chat.as_mut()).await {
-            Ok(end) => match end {
-                SessionEnd::Gone => {
-                    tracing::info!("supervisor: player gone, exiting");
-                    let _ = player.send(Command::SetConnection(ConnStatus::Disconnected));
-                    return;
+            Ok(end) => {
+                let end = match end {
+                    SessionEnd::Gone => {
+                        tracing::info!("supervisor: player gone, exiting");
+                        let _ =
+                            player.send(Command::SetConnection(ConnStatus::Disconnected));
+                        return;
+                    }
+                    SessionEnd::WantedDown => LinkEnd::WantedDown,
+                    SessionEnd::Lost => LinkEnd::Lost,
+                    SessionEnd::Failed => LinkEnd::Failed,
+                };
+                let (slept, next) = advance_backoff(backoff, end);
+                if end == LinkEnd::Lost {
+                    tracing::warn!("supervisor: link lost, retry in {slept:?}");
                 }
-                SessionEnd::WantedDown => backoff = BACKOFF_MIN,
-                SessionEnd::Lost => {
-                    // The link *was* up: the server was alive moments ago,
-                    // so retry promptly. Resetting here also un-ratchets the
-                    // ladder after every successful run — without it,
-                    // connected mode walked up to the 60 s cap on transient
-                    // blips and never came back down (#3).
-                    tracing::warn!("supervisor: link lost, retry in {BACKOFF_MIN:?}");
-                    backoff = BACKOFF_MIN;
-                    tokio::time::sleep(BACKOFF_MIN).await;
+                if !slept.is_zero() {
+                    tokio::time::sleep(slept).await;
                 }
-                SessionEnd::Failed => {
-                    // The link never came up: escalate.
-                    tracing::warn!("supervisor: connect failed, retry in {backoff:?}");
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                }
-            },
+                backoff = next;
+            }
             Err(e) => {
                 // A flood-protection ban lengthens with aggressive reconnects:
                 // start slow until it clears, then resume normal escalation.
-                if e.to_string().contains("Banned") && backoff < BACKOFF_BAN {
-                    tracing::warn!("supervisor: banned by server, slowing retries");
-                    backoff = BACKOFF_BAN;
+                let banned = e.to_string().contains("Banned");
+                let (slept, next) =
+                    advance_backoff(backoff, if banned { LinkEnd::Banned } else { LinkEnd::Failed });
+                tracing::warn!(
+                    "supervisor: connect failed ({e:#}), retry in {slept:?}{}",
+                    if banned { " (banned — slowing retries)" } else { "" }
+                );
+                if !slept.is_zero() {
+                    tokio::time::sleep(slept).await;
                 }
-                tracing::warn!("supervisor: connect failed ({e:#}), retry in {backoff:?}");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(BACKOFF_MAX);
+                backoff = next;
             }
         }
     }
@@ -580,4 +614,46 @@ async fn session(
     // Phase 1 rule: let the server process the disconnect before reconnects.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     Ok(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(d: Duration) -> u64 {
+        d.as_secs()
+    }
+
+    #[test]
+    fn backoff_escalates_and_caps() {
+        let mut b = BACKOFF_MIN;
+        let mut slept = Vec::new();
+        for _ in 0..8 {
+            let (s, n) = advance_backoff(b, LinkEnd::Failed);
+            slept.push(secs(s));
+            b = n;
+        }
+        assert_eq!(slept, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[test]
+    fn backoff_resets_after_link_loss_and_idle() {
+        // #3 / IMP-26: a session that *was* connected must not leave the
+        // ladder ratcheted high — the next failure retries promptly.
+        let (s, n) = advance_backoff(Duration::from_secs(60), LinkEnd::Lost);
+        assert_eq!((secs(s), secs(n)), (1, 1));
+        // Idle (no humans): no sleep at all, ladder reset for next time.
+        let (s, n) = advance_backoff(Duration::from_secs(60), LinkEnd::WantedDown);
+        assert_eq!(secs(s), 0);
+        assert_eq!(secs(n), 1);
+    }
+
+    #[test]
+    fn backoff_ban_floors_and_escalates_from_there() {
+        let (s, n) = advance_backoff(BACKOFF_MIN, LinkEnd::Banned);
+        assert_eq!((secs(s), secs(n)), (20, 40));
+        // Already past the floor: escalate normally from the current value.
+        let (s, n) = advance_backoff(Duration::from_secs(30), LinkEnd::Banned);
+        assert_eq!((secs(s), secs(n)), (30, 60));
+    }
 }
