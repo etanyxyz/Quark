@@ -39,7 +39,24 @@ pub(crate) fn track_val(t: &Track) -> Value {
     })
 }
 
-/// The single state document the UI (and SSE) renders from.
+fn conn_str(c: ConnStatus) -> &'static str {
+    match c {
+        ConnStatus::Disconnected => "disconnected",
+        ConnStatus::Connecting => "connecting",
+        ConnStatus::Connected => "connected",
+    }
+}
+
+fn presence_str(p: Presence) -> &'static str {
+    match p {
+        Presence::Unknown => "unknown",
+        Presence::Empty => "empty",
+        Presence::Occupied => "occupied",
+    }
+}
+
+/// The full state document the UI renders from. Shipped over SSE only when
+/// `queue_version` moves (#25).
 pub(crate) fn state_json(s: &Snapshot) -> Value {
     json!({
         "state": match s.state {
@@ -63,19 +80,24 @@ pub(crate) fn state_json(s: &Snapshot) -> Value {
             RepeatMode::All => "all",
         },
         "volume": s.volume,
-        "connection": match s.connection {
-            ConnStatus::Disconnected => "disconnected",
-            ConnStatus::Connecting => "connecting",
-            ConnStatus::Connected => "connected",
-        },
-        "presence": match s.presence {
-            Presence::Unknown => "unknown",
-            Presence::Empty => "empty",
-            Presence::Occupied => "occupied",
-        },
+        "connection": conn_str(s.connection),
+        "presence": presence_str(s.presence),
         "error": s.last_error,
         "whisper": s.whisper,
         "bitrate_kbps": s.bitrate_kbps,
+        "queue_version": s.queue_version,
+    })
+}
+
+/// Per-second SSE tick: the scalars that can change *without* a queue
+/// structure change (#25). The UI merges this into the last full document;
+/// the queue itself only rides along when `queue_version` moves.
+pub(crate) fn tick_json(s: &Snapshot) -> Value {
+    json!({
+        "queue_version": s.queue_version,
+        "position": s.position.as_secs_f64(),
+        "connection": conn_str(s.connection),
+        "presence": presence_str(s.presence),
     })
 }
 

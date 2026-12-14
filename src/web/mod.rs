@@ -37,8 +37,9 @@ use crate::ts::SupervisorHandle;
 #[derive(Clone)]
 pub struct WebState {
     pub password: Arc<String>,
-    /// HMAC key for session cookies; random per process (restart logs
-    /// everyone out, which is the right default for a LAN bot).
+    /// HMAC key material for session cookies; random per process (restart
+    /// logs everyone out). Mixed with the password via [`session_key`], so
+    /// rotating `WEB_PASSWORD` also invalidates outstanding cookies (#26).
     pub secret: Arc<Vec<u8>>,
     pub player: PlayerHandle,
     pub sup: SupervisorHandle,
@@ -62,23 +63,37 @@ pub fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-fn sign(secret: &[u8], expires: u64) -> String {
+/// Session lifetime (#26): long enough to stay convenient on a LAN
+/// appliance, short enough that a leaked cookie expires on its own.
+const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Signing key: the per-process random secret mixed with the configured
+/// password, so rotating `WEB_PASSWORD` invalidates outstanding cookies
+/// even without a restart (#26).
+fn session_key(secret: &[u8], password: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac accepts any key length");
+    mac.update(b"quark-session-v2\0");
+    mac.update(password);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn sign(key: &[u8], expires: u64) -> String {
     let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret).expect("hmac accepts any key length");
+        Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
     mac.update(&expires.to_le_bytes()[..]);
     hex::encode(mac.finalize().into_bytes())
 }
 
 /// `expiry_unix.hmac_hex` — stateless, so a restart only invalidates via key.
-fn make_cookie_value(secret: &[u8], ttl: Duration) -> String {
-    let expires = now_epoch() + ttl.as_secs();
-    format!("{expires}.{}", sign(secret, expires))
+fn make_cookie_value_at(key: &[u8], expires: u64) -> String {
+    format!("{expires}.{}", sign(key, expires))
 }
 
-fn valid_cookie(secret: &[u8], password: &[u8], value: &str) -> bool {
-    // A zeroed password check happens at login, not here; keep the arg for
-    // symmetry/debugging.
-    let _ = password;
+fn make_cookie_value(key: &[u8], ttl: Duration) -> String {
+    make_cookie_value_at(key, now_epoch() + ttl.as_secs())
+}
+
+fn valid_cookie(key: &[u8], value: &str) -> bool {
     let Some((exp_s, sig)) = value.split_once('.') else {
         return false;
     };
@@ -92,9 +107,21 @@ fn valid_cookie(secret: &[u8], password: &[u8], value: &str) -> bool {
         return false;
     };
     let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret).expect("hmac accepts any key length");
+        Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
     mac.update(&expires.to_le_bytes()[..]);
     mac.verify_slice(&got).is_ok()
+}
+
+/// Set-Cookie attributes. `Secure` only when the deployment is HTTPS
+/// (derived from the public URL's scheme): over plain LAN HTTP the flag
+/// would make browsers drop the cookie entirely (#26).
+fn cookie_attrs(public_url: &str, ttl: Duration) -> String {
+    let secure = public_url.trim().to_ascii_lowercase().starts_with("https://");
+    format!(
+        "Path=/; HttpOnly; SameSite=Lax; Max-Age={};{}",
+        ttl.as_secs(),
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 fn cookie_of(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -114,8 +141,11 @@ async fn auth(State(st): State<WebState>, req: Request, next: Next) -> Response 
     {
         return next.run(req).await;
     }
-    let ok = cookie_of(req.headers(), "quarksession")
-        .is_some_and(|c| valid_cookie(&st.secret, st.password.as_bytes(), &c));
+    let ok = {
+        let key = session_key(&st.secret, st.password.as_bytes());
+        cookie_of(req.headers(), "quarksession")
+            .is_some_and(|c| valid_cookie(&key, &c))
+    };
     if ok {
         return next.run(req).await;
     }
@@ -212,10 +242,14 @@ pub async fn spawn(
 }
 
 fn session_cookie(st: &WebState) -> (axum::http::HeaderName, String) {
-    let value = make_cookie_value(&st.secret, Duration::from_secs(30 * 24 * 3600));
+    let key = session_key(&st.secret, st.password.as_bytes());
+    let value = make_cookie_value(&key, SESSION_TTL);
     (
         header::SET_COOKIE,
-        format!("quarksession={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"),
+        format!(
+            "quarksession={value}; {}",
+            cookie_attrs(&st.public_url, SESSION_TTL)
+        ),
     )
 }
 
@@ -334,21 +368,35 @@ async fn events(State(st): State<WebState>) -> Response {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last = String::new();
+        let mut last_ver: Option<u64> = None;
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 r = rx.changed() => if r.is_err() { break },
             }
-            let s = rx.borrow_and_update().clone();
-            let mut payload = api::state_json(&s);
-            // Presence engine state lives in the supervisor, not the snapshot:
-            // merge it so the UI's override label tracks reality.
-            payload["override"] = serde_json::json!(match st.sup.override_state() {
-                None => "auto",
-                Some(true) => "connected",
-                Some(false) => "disconnected",
-            });
-            let text = payload.to_string();
+            // The full document (queue included) rides only when
+            // queue_version moves; everything in between is a small tick
+            // doc — position alone used to re-serialize the whole queue
+            // every second (#25).
+            let text = {
+                let s = rx.borrow_and_update();
+                let mut payload = if last_ver != Some(s.queue_version) {
+                    last_ver = Some(s.queue_version);
+                    api::state_json(&s)
+                } else {
+                    api::tick_json(&s)
+                };
+                // Presence engine state lives in the supervisor, not the
+                // snapshot: merge it so the UI's override label tracks
+                // reality (both doc kinds — it can change between
+                // structural moves).
+                payload["override"] = serde_json::json!(match st.sup.override_state() {
+                    None => "auto",
+                    Some(true) => "connected",
+                    Some(false) => "disconnected",
+                });
+                payload.to_string()
+            };
             // Position alone does not mark the watch dirty, so compare here:
             if text != last {
                 last = text.clone();
@@ -359,4 +407,56 @@ async fn events(State(st): State<WebState>) -> Response {
         }
     };
     Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_key_binds_the_password() {
+        let k1 = session_key(b"secret", b"pw-one");
+        let k2 = session_key(b"secret", b"pw-two");
+        assert_ne!(k1, k2, "rotating the password must change the key (#26)");
+        let v = make_cookie_value(&k1, Duration::from_secs(3600));
+        assert!(valid_cookie(&k1, &v));
+        assert!(
+            !valid_cookie(&k2, &v),
+            "a pw-one cookie must fail under pw-two"
+        );
+        let k3 = session_key(b"other-secret", b"pw-one");
+        assert!(!valid_cookie(&k3, &v), "a different process secret must fail too");
+    }
+
+    #[test]
+    fn cookie_expiry_and_tamper() {
+        let k = session_key(b"secret", b"pw");
+        let expired = make_cookie_value_at(&k, now_epoch().saturating_sub(10));
+        assert!(!valid_cookie(&k, &expired));
+        let v = make_cookie_value(&k, Duration::from_secs(3600));
+        let (exp, _) = v.split_once('.').unwrap();
+        assert!(
+            !valid_cookie(&k, &format!("{exp}.deadbeef")),
+            "tampered signature must fail"
+        );
+        assert!(!valid_cookie(&k, "garbage"));
+        assert!(!valid_cookie(&k, "123"));
+        assert!(!valid_cookie(&k, "not-a-number.deadbeef"));
+    }
+
+    #[test]
+    fn secure_flag_only_under_https() {
+        let attrs = cookie_attrs("https://quark.lan:8443", Duration::from_secs(60));
+        assert!(attrs.contains("; Secure"), "{attrs}");
+        assert!(attrs.contains("Max-Age=60"));
+        let plain = cookie_attrs("http://192.168.1.5:8080", Duration::from_secs(60));
+        assert!(!plain.contains("Secure"), "{plain}");
+        assert!(plain.contains("HttpOnly"));
+        assert!(plain.contains("SameSite=Lax"));
+    }
+
+    #[test]
+    fn session_ttl_is_one_week() {
+        assert_eq!(SESSION_TTL, Duration::from_secs(7 * 24 * 3600));
+    }
 }

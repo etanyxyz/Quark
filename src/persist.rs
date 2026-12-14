@@ -370,6 +370,7 @@ mod tests {
             whisper: true,
             bitrate_kbps: 256,
             history: vec![],
+            queue_version: 0,
         };
         let st = from_snapshot(&s);
         assert_eq!(st.current, 1);

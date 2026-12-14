@@ -82,6 +82,12 @@ pub struct Snapshot {
     pub bitrate_kbps: u32,
     /// Recently played, newest first.
     pub history: Vec<HistoryEntry>,
+    /// Bumped whenever `publish()` detects a structural change (state,
+    /// current entry, queue ids/order, modes, volume, audio settings,
+    /// history, error). The SSE layer ships the full queue document only
+    /// when this moves; position-only updates ride as small tick docs
+    /// (#25).
+    pub queue_version: u64,
 }
 
 impl Default for Snapshot {
@@ -100,6 +106,7 @@ impl Default for Snapshot {
             whisper: false,
             bitrate_kbps: crate::audio::settings::MAX_NORMAL_KBPS,
             history: Vec::new(),
+            queue_version: 0,
         }
     }
 }
@@ -236,6 +243,7 @@ impl Player {
             resume_at: None,
             last_error: None,
             history: Vec::new(),
+            queue_version: 0,
             out: st,
             rx: cr,
         };
@@ -267,6 +275,9 @@ struct Actor {
     current_file: Option<(EntryId, Arc<EncodedFile>)>,
     /// (entry, seek) waiting for its fetch to land.
     pending_play: Option<(EntryId, f64)>,
+    /// Structure-change counter mirrored into [`Snapshot::queue_version`]
+    /// (#25).
+    queue_version: u64,
     state: PlayState,
     /// Paused by the presence engine (idle), not by a user.
     auto_paused: bool,
@@ -868,6 +879,11 @@ impl Actor {
                 .iter()
                 .map(|e| e.id)
                 .ne(self.queue.ids_in_order());
+        if structural {
+            // Bump so the SSE layer can ship the full queue document only
+            // on structural moves; position-only updates ride as ticks (#25).
+            self.queue_version += 1;
+        }
         let pos_moved = {
             let diff = position.max(cur.position) - position.min(cur.position);
             diff >= Duration::from_millis(250) || structural
@@ -889,6 +905,7 @@ impl Actor {
             whisper,
             bitrate_kbps,
             history: self.history.clone(),
+            queue_version: self.queue_version,
         };
         drop(cur);
         let _ = self.out.send(snap);
@@ -972,6 +989,44 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_version_tracks_structure_not_position() {
+        // #25: the SSE layer ships the full queue document only when
+        // queue_version moves — position-only publishes must not bump it.
+        let c = ctx();
+        c.h.send(Command::Play {
+            tracks: vec![ttrack(1, 2.0)],
+            start: 0,
+        })
+        .unwrap();
+        let s = wait_for(&c.h, 2000, |s| {
+            s.state == PlayState::Playing && s.current.as_ref().map(|e| e.id) == Some(1)
+        })
+        .await;
+        let v = s.queue_version;
+        assert!(v > 0, "starting playback is a structural change");
+        // Let the position advance across several publish thresholds: the
+        // version must not move.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let s2 = c.h.snapshot();
+        assert!(s2.position > s.position, "position advanced");
+        assert_eq!(
+            s2.queue_version, v,
+            "position-only ticks must not bump queue_version"
+        );
+        // Enqueueing is structural.
+        c.h
+            .send(Command::Enqueue {
+                tracks: vec![ttrack(2, 2.0)],
+                mode: crate::player::EnqueueMode::End,
+            })
+            .unwrap();
+        let s3 = wait_for(&c.h, 2000, |s| s.queue.len() == 2).await;
+        assert!(s3.queue_version > v, "enqueue must bump queue_version");
+        c.h.send(Command::Stop).unwrap();
+        c.t.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread")]

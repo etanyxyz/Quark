@@ -1129,7 +1129,19 @@ setInterval(async () => {
 
 function connectSSE() {
   const es = new EventSource("/events");
-  es.addEventListener("state", (ev) => render(JSON.parse(ev.data)));
+  // The full doc carries the queue; ticks are small scalars (position /
+  // connection / presence / override) merged into the cached full doc —
+  // the queue only rides along when queue_version moves (#25).
+  let lastFull = null;
+  es.addEventListener("state", (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.queue !== undefined) {
+      lastFull = d;
+      render(d);
+    } else if (lastFull) {
+      render({ ...lastFull, ...d });
+    }
+  });
   es.onerror = () => { /* EventSource auto-reconnects */ };
 }
 
